@@ -1,0 +1,6 @@
+{
+  "name": "PCS SUPER BOT",
+  "description": "मराठी AI वेब ऑटोमेशन, डेटा एक्सट्रॅक्टर आणि डिझाईन X-Ray स्टुडिओ (Playwright + Gemini + Streamlit)",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

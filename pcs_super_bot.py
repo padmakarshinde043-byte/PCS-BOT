@@ -1,0 +1,2162 @@
+# -*- coding: utf-8 -*-
+"""
+PCS SUPER BOT — Web Data Extractor & Tech/Design X-Ray Studio
+Stack: Python, Streamlit, Playwright (Stealth), Pandas, BeautifulSoup, OpenPyXL, google-genai
+Models: gemini-2.5-flash (Data/Voice/Planning) & gemini-2.5-pro (Tech & Design X-Ray)
+"""
+
+import asyncio
+import hashlib
+import html as html_lib
+import io
+import json
+import os
+import random
+import re
+import sys
+import time
+import urllib.request
+import zipfile
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
+import pandas as pd
+import streamlit as st
+import streamlit.components.v1 as components
+from bs4 import BeautifulSoup
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
+from playwright.sync_api import BrowserContext, Page, sync_playwright
+
+if sys.platform.startswith("win"):
+    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+
+load_dotenv()
+
+SESSION_DIR = os.path.abspath("./pcs_browser_session")
+CHECKPOINT_FILE = os.path.abspath("./pcs_checkpoints.json")
+PROFILES_FILE = os.path.abspath("./pcs_profiles.json")
+
+STEALTH_INIT_JS = """
+Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+window.chrome = window.chrome || { runtime: {} };
+"""
+
+st.set_page_config(
+    page_title="PCS SUPER BOT",
+    page_icon="🤖",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+CUSTOM_CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+
+:root {
+    color-scheme: dark;
+}
+
+.stApp, [data-testid="stAppViewContainer"] {
+    background-color: #070B14 !important;
+    color: #E2E8F0 !important;
+    font-family: 'Plus Jakarta Sans', sans-serif !important;
+}
+
+[data-testid="stSidebar"] {
+    background-color: #0B1220 !important;
+    border-right: 1px solid #1E293B !important;
+}
+
+html, body, [class*="css"] {
+    font-family: 'Plus Jakarta Sans', sans-serif;
+    color: #E2E8F0;
+}
+
+code, pre {
+    font-family: 'JetBrains Mono', monospace !important;
+}
+
+.pcs-header {
+    padding: 0.9rem 1.25rem;
+    border: 1px solid #1E293B;
+    border-radius: 10px;
+    background: #0F172A;
+    margin-bottom: 1rem;
+}
+
+.pcs-title {
+    font-size: 1.5rem;
+    font-weight: 700;
+    color: #F8FAFC;
+    margin: 0;
+}
+
+.pcs-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin: 12px 0 16px 0;
+}
+
+.pcs-kpi-card {
+    background: #0F172A;
+    border: 1px solid #1E293B;
+    border-radius: 10px;
+    padding: 12px 14px;
+}
+
+.pcs-kpi-label {
+    font-size: 0.78rem;
+    color: #94A3B8;
+    margin-bottom: 4px;
+}
+
+.pcs-kpi-value {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 1.45rem;
+    font-weight: 700;
+}
+
+.pcs-green { color: #34D399 !important; }
+.pcs-blue { color: #38BDF8 !important; }
+.pcs-red { color: #FB7185 !important; }
+
+.pcs-terminal {
+    position: relative;
+    overflow: hidden;
+    background: #050911;
+    border: 1px solid #1E293B;
+    border-radius: 12px;
+    padding: 14px 16px;
+    margin: 12px 0 16px 0;
+    font-family: 'JetBrains Mono', monospace;
+}
+
+.pcs-terminal::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, transparent, rgba(52, 211, 153, 0.45), rgba(56, 189, 248, 0.45), transparent);
+    animation: pcsScanline 3.2s linear infinite;
+    pointer-events: none;
+}
+
+@keyframes pcsScanline {
+    0% { top: 0%; opacity: 0.15; }
+    50% { opacity: 0.5; }
+    100% { top: 100%; opacity: 0.15; }
+}
+
+@keyframes pcsBlink {
+    0%, 49% { opacity: 1; }
+    50%, 100% { opacity: 0; }
+}
+
+.pcs-cursor {
+    display: inline-block;
+    width: 8px;
+    height: 14px;
+    background: #34D399;
+    margin-left: 6px;
+    vertical-align: middle;
+    animation: pcsBlink 1s steps(2, start) infinite;
+}
+
+.pcs-term-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1px solid #1E293B;
+    padding-bottom: 8px;
+    margin-bottom: 10px;
+    font-size: 0.8rem;
+}
+
+.pcs-term-grid {
+    display: grid;
+    grid-template-columns: 1fr 1.35fr;
+    gap: 12px;
+}
+
+.pcs-term-panel {
+    background: #0B1220;
+    border: 1px solid #1E293B;
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 0.78rem;
+}
+
+.pcs-step-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 5px 4px;
+    border-bottom: 1px solid rgba(30, 41, 59, 0.65);
+    gap: 8px;
+}
+
+.pcs-step-row:last-child {
+    border-bottom: none;
+}
+
+.pcs-code-line {
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+</style>
+"""
+st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
+
+DEVANAGARI_DIGIT_TABLE = str.maketrans({chr(0x0966 + i): str(i) for i in range(10)})
+
+
+def to_english_digits(value: Any) -> str:
+    return str(value if value is not None else "").translate(DEVANAGARI_DIGIT_TABLE)
+
+
+def normalize_digits_deep(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return to_english_digits(obj)
+    if isinstance(obj, list):
+        return [normalize_digits_deep(item) for item in obj]
+    if isinstance(obj, dict):
+        return {to_english_digits(k): normalize_digits_deep(v) for k, v in obj.items()}
+    return obj
+
+
+class LiveHackerConsole:
+    """Real-time Dark Mode coding stream, step tracker, and live data feed."""
+
+    def __init__(self, title: str, step_defs: List[Tuple[str, str]]) -> None:
+        self.title = to_english_digits(title)
+        self.placeholder = st.empty()
+        self.steps: List[Dict[str, str]] = [
+            {"id": sid, "label": to_english_digits(label), "status": "pending", "time": "--:--:--"}
+            for sid, label in step_defs
+        ]
+        self.code_lines: List[Tuple[str, str]] = []
+        self.feed_lines: List[Tuple[str, str, str, str]] = []
+        self.render()
+
+    def _now(self) -> str:
+        return datetime.now().strftime("%H:%M:%S")
+
+    def set_step(self, step_id: str, status: str, detail: Optional[str] = None) -> None:
+        for step in self.steps:
+            if step["id"] == step_id:
+                step["status"] = status
+                step["time"] = self._now()
+                if detail:
+                    step["label"] = to_english_digits(detail)
+                break
+        self.render()
+
+    def push_code(self, code: str, tone: str = "green") -> None:
+        self.code_lines.append((to_english_digits(code), tone))
+        self.code_lines = self.code_lines[-10:]
+        self.render()
+
+    def push_feed(self, tag: str, message: str, tone: str = "blue") -> None:
+        self.feed_lines.append((self._now(), to_english_digits(tag), to_english_digits(message), tone))
+        self.feed_lines = self.feed_lines[-10:]
+        self.render()
+
+    def render(self) -> None:
+        done_count = sum(1 for s in self.steps if s["status"] == "done")
+        total = max(len(self.steps), 1)
+        pct = int((done_count / total) * 100)
+        is_running = any(s["status"] == "running" for s in self.steps)
+
+        step_html_parts: List[str] = []
+        for idx, s in enumerate(self.steps, start=1):
+            st_val = s["status"]
+            if st_val == "done":
+                badge = '<span class="pcs-green">[DONE]</span>'
+                cls = "pcs-green"
+            elif st_val == "running":
+                badge = '<span class="pcs-blue">[LIVE]</span>'
+                cls = "pcs-blue"
+            elif st_val == "error":
+                badge = '<span class="pcs-red">[ERR ]</span>'
+                cls = "pcs-red"
+            else:
+                badge = '<span style="color:#64748B">[WAIT]</span>'
+                cls = ""
+            safe_lbl = html_lib.escape(s["label"])
+            step_html_parts.append(
+                f'<div class="pcs-step-row">'
+                f'<span class="{cls}">{idx}. {badge} {safe_lbl}</span>'
+                f'<span style="color:#64748B;font-size:0.72rem;">{s["time"]}</span>'
+                f"</div>"
+            )
+
+        code_html_parts: List[str] = []
+        for line_txt, tone in self.code_lines:
+            cls = f"pcs-{tone}" if tone in ("green", "blue", "red") else "pcs-green"
+            code_html_parts.append(
+                f'<div class="pcs-code-line {cls}">&gt; {html_lib.escape(line_txt)}</div>'
+            )
+        if is_running:
+            code_html_parts.append(
+                '<div class="pcs-code-line pcs-green">&gt; running...<span class="pcs-cursor"></span></div>'
+            )
+
+        feed_html_parts: List[str] = []
+        for ts, tag, msg, tone in self.feed_lines:
+            cls = f"pcs-{tone}" if tone in ("green", "blue", "red") else "pcs-blue"
+            feed_html_parts.append(
+                f'<div class="pcs-code-line">'
+                f'<span style="color:#64748B">[{ts}]</span> '
+                f'<span class="{cls}">[{html_lib.escape(tag)}]</span> '
+                f'<span style="color:#E2E8F0">{html_lib.escape(msg)}</span>'
+                f"</div>"
+            )
+
+        html_out = f"""
+        <div class="pcs-terminal">
+            <div class="pcs-term-head">
+                <span class="pcs-green">● {html_lib.escape(self.title)}</span>
+                <span class="pcs-blue">STEPS {done_count}/{total} ({pct}%)</span>
+            </div>
+            <div class="pcs-term-grid">
+                <div class="pcs-term-panel">
+                    <div class="pcs-blue" style="margin-bottom:6px;font-weight:600;">LIVE STEPS</div>
+                    {"".join(step_html_parts)}
+                </div>
+                <div style="display:flex;flex-direction:column;gap:10px;">
+                    <div class="pcs-term-panel">
+                        <div class="pcs-green" style="margin-bottom:6px;font-weight:600;">CODE STREAM (pcs_engine.py)</div>
+                        {"".join(code_html_parts) or '<div style="color:#64748B">Starting...</div>'}
+                    </div>
+                    <div class="pcs-term-panel">
+                        <div class="pcs-blue" style="margin-bottom:6px;font-weight:600;">LIVE DATA FEED</div>
+                        {"".join(feed_html_parts) or '<div style="color:#64748B">Waiting...</div>'}
+                    </div>
+                </div>
+            </div>
+        </div>
+        """
+        self.placeholder.markdown(html_out, unsafe_allow_html=True)
+
+
+def apply_stealth(page: Page) -> None:
+    page.add_init_script(STEALTH_INIT_JS)
+    try:
+        from playwright_stealth import stealth_sync  # type: ignore
+        stealth_sync(page)
+        return
+    except Exception:
+        pass
+    try:
+        from playwright_stealth import Stealth  # type: ignore
+        Stealth().apply_stealth_sync(page)
+    except Exception:
+        pass
+
+
+def human_delay(min_sec: float = 0.8, max_sec: float = 2.0) -> None:
+    time.sleep(random.uniform(min_sec, max_sec))
+
+
+def get_gemini_client(api_key: str) -> genai.Client:
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        raise ValueError("Enter a valid GEMINI_API_KEY.")
+    return genai.Client(api_key=clean_key)
+
+
+def normalize_url(raw_url: str) -> str:
+    url = (raw_url or "").strip()
+    if not url:
+        return ""
+    if not urlparse(url).scheme:
+        url = "https://" + url
+    return url
+
+
+def extract_json_block(text: str) -> Dict[str, Any]:
+    cleaned = (text or "").strip()
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+    return json.loads(cleaned)
+
+
+def transcribe_voice_command(api_key: str, audio_bytes: bytes) -> str:
+    client = get_gemini_client(api_key)
+    audio_part = types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav")
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=[
+            "Transcribe this spoken command accurately into clear English text using ASCII digits (0-9). Return only the text.",
+            audio_part,
+        ],
+    )
+    return to_english_digits((response.text or "").strip())
+
+
+def load_profiles() -> List[Dict[str, Any]]:
+    if not os.path.exists(PROFILES_FILE):
+        return []
+    try:
+        with open(PROFILES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_profile(profile: Dict[str, Any]) -> None:
+    profiles = [p for p in load_profiles() if p.get("name") != profile.get("name")]
+    profiles.insert(0, profile)
+    with open(PROFILES_FILE, "w", encoding="utf-8") as f:
+        json.dump(profiles, f, ensure_ascii=False, indent=2)
+
+
+def delete_profile(name: str) -> None:
+    profiles = [p for p in load_profiles() if p.get("name") != name]
+    with open(PROFILES_FILE, "w", encoding="utf-8") as f:
+        json.dump(profiles, f, ensure_ascii=False, indent=2)
+
+
+def checkpoint_key(url: str) -> str:
+    return hashlib.sha256(normalize_url(url).encode("utf-8")).hexdigest()[:16]
+
+
+def load_checkpoint(url: str) -> Optional[Dict[str, Any]]:
+    if not os.path.exists(CHECKPOINT_FILE):
+        return None
+    try:
+        with open(CHECKPOINT_FILE, "r", encoding="utf-8") as f:
+            store = json.load(f)
+        return store.get(checkpoint_key(url))
+    except Exception:
+        return None
+
+
+def save_checkpoint(url: str, completed_paths: List[str], records: List[Dict[str, Any]]) -> None:
+    store: Dict[str, Any] = {}
+    if os.path.exists(CHECKPOINT_FILE):
+        try:
+            with open(CHECKPOINT_FILE, "r", encoding="utf-8") as f:
+                store = json.load(f)
+        except Exception:
+            store = {}
+    store[checkpoint_key(url)] = {
+        "url": normalize_url(url),
+        "updated_at": datetime.now().isoformat(),
+        "completed_paths": completed_paths,
+        "records": records,
+    }
+    with open(CHECKPOINT_FILE, "w", encoding="utf-8") as f:
+        json.dump(store, f, ensure_ascii=False)
+
+
+def clear_checkpoint(url: str) -> None:
+    if not os.path.exists(CHECKPOINT_FILE):
+        return
+    try:
+        with open(CHECKPOINT_FILE, "r", encoding="utf-8") as f:
+            store = json.load(f)
+        store.pop(checkpoint_key(url), None)
+        with open(CHECKPOINT_FILE, "w", encoding="utf-8") as f:
+            json.dump(store, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def run_data_hygiene(df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, int]]:
+    if df.empty:
+        return df, {
+            "total_raw": 0,
+            "duplicates_removed": 0,
+            "valid_rows": 0,
+            "invalid_udise": 0,
+            "invalid_mobile": 0,
+        }
+
+    total_raw = len(df)
+    cleaned_df = df.drop_duplicates().reset_index(drop=True)
+    duplicates_removed = total_raw - len(cleaned_df)
+
+    udise_cols = [c for c in cleaned_df.columns if "udise" in str(c).lower()]
+    mobile_cols = [
+        c for c in cleaned_df.columns
+        if any(k in str(c).lower() for k in ["mobile", "phone", "contact"])
+    ]
+
+    invalid_udise = 0
+    invalid_mobile = 0
+    flags: List[str] = []
+
+    for _, row in cleaned_df.iterrows():
+        row_issues: List[str] = []
+        for uc in udise_cols:
+            digits = re.sub(r"\D", "", str(row.get(uc, "")))
+            if digits and not re.fullmatch(r"\d{11}", digits):
+                invalid_udise += 1
+                row_issues.append("Invalid UDISE")
+        for mc in mobile_cols:
+            digits = re.sub(r"\D", "", str(row.get(mc, "")))
+            if digits.startswith("91") and len(digits) == 12:
+                digits = digits[2:]
+            if digits and not re.fullmatch(r"[6-9]\d{9}", digits):
+                invalid_mobile += 1
+                row_issues.append("Invalid Mobile")
+        flags.append(", ".join(row_issues) if row_issues else "Valid")
+
+    if udise_cols or mobile_cols:
+        cleaned_df["Status"] = flags
+
+    return cleaned_df, {
+        "total_raw": total_raw,
+        "duplicates_removed": duplicates_removed,
+        "valid_rows": len(cleaned_df),
+        "invalid_udise": invalid_udise,
+        "invalid_mobile": invalid_mobile,
+    }
+
+
+def safe_sheet_name(raw_name: str, existing: set) -> str:
+    cleaned = re.sub(r"[\\/*?:\[\]]", "_", str(raw_name)).strip() or "Sheet"
+    base = cleaned[:28]
+    candidate = cleaned[:31]
+    idx = 1
+    while candidate in existing:
+        candidate = f"{base}_{idx}"[:31]
+        idx += 1
+    existing.add(candidate)
+    return candidate
+
+
+def _auto_fit_worksheet(ws: Any, df: pd.DataFrame) -> None:
+    for idx, col in enumerate(df.columns, start=1):
+        col_values = df[col].astype(str).tolist() if not df.empty else []
+        max_len = max([len(str(col))] + [len(v) for v in col_values], default=12)
+        col_letter = ws.cell(row=1, column=idx).column_letter
+        ws.column_dimensions[col_letter].width = min(max_len + 4, 48)
+
+
+def dataframe_to_multisheet_excel(
+    df: pd.DataFrame,
+    hygiene: Dict[str, int],
+) -> bytes:
+    output = io.BytesIO()
+    used_names: set = set()
+
+    summary_rows = [
+        {"Metric": "Raw Rows", "Value": hygiene.get("total_raw", len(df))},
+        {"Metric": "Duplicates Removed", "Value": hygiene.get("duplicates_removed", 0)},
+        {"Metric": "Valid Rows", "Value": hygiene.get("valid_rows", len(df))},
+        {"Metric": "Invalid UDISE", "Value": hygiene.get("invalid_udise", 0)},
+        {"Metric": "Invalid Mobile", "Value": hygiene.get("invalid_mobile", 0)},
+        {"Metric": "Created At", "Value": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
+    ]
+    summary_df = pd.DataFrame(summary_rows)
+
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        summary_name = safe_sheet_name("Summary", used_names)
+        summary_df.to_excel(writer, index=False, sheet_name=summary_name)
+        _auto_fit_worksheet(writer.sheets[summary_name], summary_df)
+
+        all_name = safe_sheet_name("All_Data", used_names)
+        df.to_excel(writer, index=False, sheet_name=all_name)
+        _auto_fit_worksheet(writer.sheets[all_name], df)
+
+        group_col = next(
+            (c for c in ["Taluka", "Department", "District", "Level_1"] if c in df.columns),
+            None,
+        )
+        if group_col:
+            for grp_val, grp_df in df.groupby(group_col, sort=False):
+                if len(used_names) >= 25:
+                    break
+                sname = safe_sheet_name(str(grp_val), used_names)
+                grp_df.to_excel(writer, index=False, sheet_name=sname)
+                _auto_fit_worksheet(writer.sheets[sname], grp_df)
+
+    output.seek(0)
+    return output.getvalue()
+
+
+def push_to_google_apps_script(webhook_url: str, df: pd.DataFrame) -> Tuple[bool, str]:
+    payload = json.dumps(
+        {
+            "columns": df.columns.tolist(),
+            "rows": df.fillna("").to_dict(orient="records"),
+            "uploaded_at": datetime.now().isoformat(),
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    req = urllib.request.Request(
+        webhook_url.strip(),
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return 200 <= resp.status < 300, f"HTTP {resp.status}"
+
+
+def open_login_browser_session(url: str) -> None:
+    target_url = normalize_url(url)
+    if not target_url:
+        raise ValueError("Enter a valid URL.")
+    os.makedirs(SESSION_DIR, exist_ok=True)
+
+    with sync_playwright() as p:
+        context = p.chromium.launch_persistent_context(
+            user_data_dir=SESSION_DIR,
+            headless=False,
+            channel="chrome" if sys.platform.startswith("win") else None,
+            args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
+            viewport={"width": 1366, "height": 860},
+        )
+        page = context.pages[0] if context.pages else context.new_page()
+        apply_stealth(page)
+        page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+
+        start = time.time()
+        while time.time() - start < 600:
+            if len(context.pages) == 0:
+                break
+            time.sleep(0.8)
+        try:
+            context.close()
+        except Exception:
+            pass
+
+
+def plan_extraction_strategy(
+    client: genai.Client,
+    html_snippet: str,
+    user_command: str,
+) -> Dict[str, Any]:
+    prompt = f"""
+You are a Playwright automation engineer.
+Command: "{user_command}"
+
+Analyze this HTML and return valid JSON only:
+{{
+  "dropdown_selectors": ["ordered CSS selectors e.g. select#district, select#taluka"],
+  "submit_button_selector": "CSS selector or empty string",
+  "next_page_selector": "Next page CSS selector or empty string",
+  "target_columns": ["column names"],
+  "strategy_summary": "short 1-line plan in English"
+}}
+
+HTML:
+{html_snippet[:14000]}
+"""
+    try:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.1,
+            ),
+        )
+        return extract_json_block(response.text or "{}")
+    except Exception:
+        return {
+            "dropdown_selectors": [],
+            "submit_button_selector": "",
+            "next_page_selector": "",
+            "target_columns": [],
+            "strategy_summary": "Auto table, JSON sniffer, and dropdown scan.",
+        }
+
+
+def parse_tables_with_bs4(
+    html: str,
+    context_meta: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    soup = BeautifulSoup(html, "html.parser")
+    rows_out: List[Dict[str, Any]] = []
+    meta = context_meta or {}
+
+    for table in soup.find_all("table"):
+        headers: List[str] = []
+        thead = table.find("thead")
+        if thead:
+            headers = [th.get_text(" ", strip=True) for th in thead.find_all(["th", "td"])]
+
+        for r_idx, tr in enumerate(table.find_all("tr")):
+            cells = tr.find_all(["td", "th"])
+            if not cells:
+                continue
+            cell_texts = [c.get_text(" ", strip=True) for c in cells]
+
+            if r_idx == 0 and not headers and all(c.name == "th" for c in cells):
+                headers = cell_texts
+                continue
+            if not any(cell_texts):
+                continue
+            if not headers:
+                headers = [f"Column_{i + 1}" for i in range(len(cell_texts))]
+
+            record: Dict[str, Any] = dict(meta)
+            for idx, val in enumerate(cell_texts):
+                col_name = headers[idx] if idx < len(headers) and headers[idx] else f"Column_{idx + 1}"
+                record[col_name] = val
+            rows_out.append(record)
+
+    return rows_out
+
+
+def extract_records_from_json_payload(payload: Any, context_meta: Dict[str, str]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+
+    def inspect(node: Any) -> Optional[List[Dict[str, Any]]]:
+        if isinstance(node, list) and len(node) >= 2 and all(isinstance(x, dict) for x in node[:5]):
+            return node
+        if isinstance(node, dict):
+            for val in node.values():
+                found = inspect(val)
+                if found:
+                    return found
+        return None
+
+    arr = inspect(payload)
+    if arr:
+        for item in arr[:250]:
+            flat: Dict[str, Any] = dict(context_meta)
+            for k, v in item.items():
+                flat[str(k)] = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+            rows.append(flat)
+    return rows
+
+
+def collect_pdf_links(html: str, base_url: str) -> List[str]:
+    soup = BeautifulSoup(html, "html.parser")
+    pdfs: List[str] = []
+    for a in soup.find_all("a", href=True):
+        href = str(a["href"]).strip()
+        if ".pdf" in href.lower():
+            if href.startswith("http"):
+                pdfs.append(href)
+            else:
+                parsed = urlparse(base_url)
+                pdfs.append(f"{parsed.scheme}://{parsed.netloc}/{href.lstrip('/')}")
+    return list(dict.fromkeys(pdfs))[:25]
+
+
+def ai_fallback_extract_rows(
+    client: genai.Client,
+    page_text: str,
+    user_command: str,
+    context_meta: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    prompt = f"""
+Extract structured rows from the text below based on the command.
+Command: "{user_command}"
+Return JSON only: {{"rows": [ {{...}}, {{...}} ]}}
+
+Text:
+{page_text[:15000]}
+"""
+    try:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.0,
+            ),
+        )
+        parsed = extract_json_block(response.text or '{"rows": []}')
+        rows = parsed.get("rows", [])
+        if isinstance(rows, list):
+            return [{**(context_meta or {}), **r} for r in rows if isinstance(r, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def run_data_extractor(
+    url: str,
+    user_command: str,
+    api_key: str,
+    use_persistent_session: bool,
+    wait_for_login_sec: int,
+    max_options_per_level: int,
+    max_pages: int,
+    resume_from_checkpoint: bool,
+    enable_json_sniffer: bool,
+    console: LiveHackerConsole,
+    progress_cb: Callable[[float, str], None],
+) -> Dict[str, Any]:
+    client = get_gemini_client(api_key)
+    target_url = normalize_url(url)
+    if not target_url:
+        raise ValueError("Enter a valid portal URL.")
+
+    checkpoint = load_checkpoint(target_url) if resume_from_checkpoint else None
+    completed_paths: List[str] = list(checkpoint.get("completed_paths", [])) if checkpoint else []
+    records: List[Dict[str, Any]] = list(checkpoint.get("records", [])) if checkpoint else []
+    sniffed_json_queue: List[Any] = []
+    pdf_links: List[str] = []
+    error_screenshot: Optional[bytes] = None
+    strategy_note = ""
+
+    with sync_playwright() as p:
+        launch_args = ["--disable-blink-features=AutomationControlled", "--no-sandbox", "--start-maximized"]
+        user_agent = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+        context: Optional[BrowserContext] = None
+        browser = None
+        page: Optional[Page] = None
+
+        try:
+            console.set_step("launch", "running", "Launching Chrome")
+            if use_persistent_session:
+                os.makedirs(SESSION_DIR, exist_ok=True)
+                console.push_code("context = p.chromium.launch_persistent_context(SESSION_DIR, headless=False)", "green")
+                console.push_feed("SESSION", "Opening persistent browser session", "blue")
+                context = p.chromium.launch_persistent_context(
+                    user_data_dir=SESSION_DIR,
+                    headless=False,
+                    channel="chrome" if sys.platform.startswith("win") else None,
+                    args=launch_args,
+                    user_agent=user_agent,
+                    viewport={"width": 1366, "height": 860},
+                )
+                page = context.pages[0] if context.pages else context.new_page()
+            else:
+                console.push_code("browser = p.chromium.launch(headless=False)", "green")
+                browser = p.chromium.launch(headless=False, args=launch_args)
+                context = browser.new_context(user_agent=user_agent, viewport={"width": 1366, "height": 860})
+                page = context.new_page()
+
+            apply_stealth(page)
+            console.push_code("apply_stealth(page)", "blue")
+
+            if enable_json_sniffer:
+                def on_json_response(resp: Any) -> None:
+                    try:
+                        ct = (resp.headers.get("content-type") or "").lower()
+                        if "application/json" in ct and resp.status == 200:
+                            sniffed_json_queue.append(resp.json())
+                    except Exception:
+                        pass
+
+                page.on("response", on_json_response)
+                console.push_code("page.on('response', sniff_json_payloads)", "blue")
+
+            progress_cb(0.1, "Loading portal...")
+            console.push_code(f"page.goto('{target_url}', wait_until='domcontentloaded')", "green")
+            console.push_feed("CONNECT", target_url, "blue")
+            page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+            human_delay(1.2, 2.0)
+
+            if wait_for_login_sec > 0:
+                has_password = page.locator("input[type='password']").count() > 0
+                if has_password:
+                    console.push_feed("AUTH", f"Login form detected ({wait_for_login_sec}s wait)", "blue")
+                    for _ in range(wait_for_login_sec):
+                        time.sleep(1)
+                        if page.locator("input[type='password']").count() == 0:
+                            console.push_feed("AUTH", "Login complete", "green")
+                            break
+                else:
+                    time.sleep(min(wait_for_login_sec, 4))
+
+            console.set_step("launch", "done", "Portal Connected")
+            console.set_step("plan", "running", "Scanning DOM Selectors")
+
+            html_content = page.content()
+            pdf_links = collect_pdf_links(html_content, target_url)
+            progress_cb(0.25, "Planning selectors...")
+            console.push_code("strategy = plan_extraction_strategy(gemini_2_5_flash, html)", "blue")
+            strategy = normalize_digits_deep(plan_extraction_strategy(client, html_content, user_command))
+            strategy_note = to_english_digits(strategy.get("strategy_summary", ""))
+            console.push_feed("PLAN", strategy_note or "Selectors ready", "green")
+            console.set_step("plan", "done", "Selectors Planned")
+
+            console.set_step("extract", "running", "Capturing Live Rows")
+
+            selectors: List[str] = [s for s in strategy.get("dropdown_selectors", []) if s]
+            if not selectors:
+                sel_count = page.locator("select").count()
+                selectors = [f"select >> nth={i}" for i in range(min(sel_count, 3))]
+
+            submit_sel = strategy.get("submit_button_selector", "") or ""
+            next_sel = strategy.get("next_page_selector", "") or ""
+
+            def collect_current_pages(meta: Dict[str, str]) -> List[Dict[str, Any]]:
+                out_rows: List[Dict[str, Any]] = []
+                for p_idx in range(1, max_pages + 1):
+                    human_delay(0.7, 1.4)
+                    while sniffed_json_queue:
+                        j_payload = sniffed_json_queue.pop(0)
+                        j_rows = extract_records_from_json_payload(
+                            j_payload, {**meta, "Source": "JSON_API"}
+                        )
+                        if j_rows:
+                            out_rows.extend(j_rows)
+                            console.push_code(f"captured_json_rows += {len(j_rows)}  # page={p_idx}", "green")
+                            console.push_feed("JSON", f"Page {p_idx}: +{len(j_rows)} rows", "green")
+
+                    page_html = page.content() if page else ""
+                    pdf_links.extend(collect_pdf_links(page_html, target_url))
+                    table_rows = parse_tables_with_bs4(
+                        page_html, context_meta={**meta, "Page": str(p_idx)}
+                    )
+                    if table_rows:
+                        out_rows.extend(table_rows)
+                        console.push_code(f"parse_tables(page={p_idx}) -> {len(table_rows)} rows", "green")
+                        sample_vals = " | ".join(list(str(v) for v in table_rows[0].values())[:3])
+                        console.push_feed("ROW", f"Page {p_idx} (+{len(table_rows)}): {sample_vals[:90]}", "green")
+                    elif not out_rows:
+                        txt = page.inner_text("body") if page else ""
+                        ai_rows = ai_fallback_extract_rows(
+                            client, txt, user_command, context_meta={**meta, "Page": str(p_idx)}
+                        )
+                        out_rows.extend(ai_rows)
+                        if ai_rows:
+                            console.push_feed("AI", f"Extracted {len(ai_rows)} rows", "blue")
+
+                    moved = False
+                    for n_sel in [s for s in [
+                        next_sel,
+                        "a:has-text('Next')",
+                        "button:has-text('Next')",
+                        "li.next:not(.disabled) a",
+                    ] if s]:
+                        try:
+                            loc = page.locator(n_sel).first  # type: ignore
+                            if loc.count() > 0 and loc.is_visible() and loc.is_enabled():
+                                console.push_code(f"page.locator(\"{n_sel}\").click()", "blue")
+                                loc.click(timeout=4000)
+                                page.wait_for_load_state("networkidle", timeout=7000)  # type: ignore
+                                moved = True
+                                break
+                        except Exception:
+                            continue
+                    if not moved:
+                        break
+                return out_rows
+
+            def get_opts(sel: str) -> List[Tuple[str, str]]:
+                opts: List[Tuple[str, str]] = []
+                try:
+                    opt_loc = page.locator(f"{sel} option")  # type: ignore
+                    for i in range(opt_loc.count()):
+                        val = (opt_loc.nth(i).get_attribute("value") or "").strip()
+                        lbl = (opt_loc.nth(i).inner_text() or "").strip()
+                        if any(w in lbl.lower() for w in ["--select", "select ", "choose"]):
+                            continue
+                        if val or lbl:
+                            opts.append((val, lbl))
+                except Exception:
+                    pass
+                return opts[:max_options_per_level]
+
+            def walk(level: int, meta: Dict[str, str], path_parts: List[str]) -> None:
+                if level >= len(selectors):
+                    path_key = " > ".join(path_parts)
+                    if path_key and path_key in completed_paths:
+                        console.push_feed("RESUME", f"Skipped: {path_key}", "blue")
+                        return
+
+                    for btn_sel in [s for s in [submit_sel, "button[type='submit']", "input[type='submit']"] if s]:
+                        try:
+                            btn = page.locator(btn_sel).first  # type: ignore
+                            if btn.count() > 0 and btn.is_visible() and btn.is_enabled():
+                                btn.click(timeout=4000)
+                                page.wait_for_load_state("networkidle", timeout=7000)  # type: ignore
+                                break
+                        except Exception:
+                            continue
+
+                    found_rows = collect_current_pages(meta)
+                    records.extend(found_rows)
+                    if path_key:
+                        completed_paths.append(path_key)
+                        save_checkpoint(target_url, completed_paths, records)
+                        console.push_feed("SAVE", f"Checkpoint ({len(records)} rows): {path_key}", "blue")
+                    return
+
+                sel = selectors[level]
+                opts = get_opts(sel)
+                if not opts:
+                    walk(level + 1, meta, path_parts)
+                    return
+
+                for idx, (val, lbl) in enumerate(opts):
+                    if level == 0:
+                        pct = 0.25 + 0.65 * ((idx + 1) / max(len(opts), 1))
+                        progress_cb(min(pct, 0.92), f"Step {idx + 1}/{len(opts)}: {lbl}")
+                    console.push_code(f"page.select_option('{sel}', value='{val}')  # {lbl}", "blue")
+                    console.push_feed(f"L{level + 1}", f"{lbl} ({idx + 1}/{len(opts)})", "blue")
+                    try:
+                        page.select_option(sel, value=val, timeout=5000)  # type: ignore
+                        human_delay(0.9, 1.8)
+                        try:
+                            page.wait_for_load_state("networkidle", timeout=5000)  # type: ignore
+                        except Exception:
+                            pass
+                        walk(level + 1, {**meta, f"Level_{level + 1}": lbl}, [*path_parts, lbl])
+                    except Exception as exc:
+                        console.push_feed("WARN", f"{lbl}: {exc}", "red")
+
+            if selectors:
+                walk(0, {}, [])
+            if not records:
+                progress_cb(0.75, "Reading page...")
+                records.extend(collect_current_pages({}))
+                save_checkpoint(target_url, completed_paths, records)
+
+            console.set_step("extract", "done", f"{len(records)} Raw Rows")
+            console.set_step("hygiene", "running", "Validating Data")
+            console.push_code("clean_df, hygiene = run_data_hygiene(pd.DataFrame(records))", "green")
+            progress_cb(1.0, "Completed")
+
+        except Exception as exc:
+            console.set_step("extract", "error", str(exc))
+            console.push_feed("ERROR", str(exc), "red")
+            if page is not None:
+                try:
+                    error_screenshot = page.screenshot(full_page=False)
+                except Exception:
+                    pass
+            raise RuntimeError(f"{exc}") from exc
+        finally:
+            if context is not None:
+                context.close()
+            if browser is not None:
+                browser.close()
+
+    normalized_records = normalize_digits_deep(records)
+    raw_df = pd.DataFrame(normalized_records)
+    clean_df, hygiene = run_data_hygiene(raw_df)
+    console.push_feed(
+        "HYGIENE",
+        f"Valid: {hygiene['valid_rows']} | Dupes: {hygiene['duplicates_removed']} | Bad UDISE: {hygiene['invalid_udise']} | Bad Mobile: {hygiene['invalid_mobile']}",
+        "green" if hygiene["invalid_udise"] == 0 and hygiene["invalid_mobile"] == 0 else "red",
+    )
+    console.set_step("hygiene", "done", f"{hygiene['valid_rows']} Valid Rows Ready")
+    return {
+        "df": clean_df,
+        "hygiene": hygiene,
+        "strategy_note": strategy_note,
+        "pdf_links": list(dict.fromkeys(pdf_links)),
+        "error_screenshot": error_screenshot,
+    }
+
+
+def collect_xray_artifacts(url: str, console: LiveHackerConsole) -> Dict[str, Any]:
+    target_url = normalize_url(url)
+    if not target_url:
+        raise ValueError("Enter a valid website URL.")
+
+    network_calls: List[Dict[str, Any]] = []
+
+    with sync_playwright() as p:
+        console.set_step("desktop", "running", "Desktop (1440x900)")
+        console.push_code(f"page.goto('{target_url}', viewport=1440x900)", "green")
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+        )
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
+        apply_stealth(page)
+
+        def on_response(resp: Any) -> None:
+            try:
+                req = resp.request
+                if req.resource_type in ("xhr", "fetch", "script", "stylesheet"):
+                    network_calls.append({
+                        "url": resp.url,
+                        "type": req.resource_type,
+                        "method": req.method,
+                        "status": resp.status,
+                    })
+            except Exception:
+                pass
+
+        page.on("response", on_response)
+
+        try:
+            console.push_feed("DESKTOP", target_url, "blue")
+            t0 = time.time()
+            page.goto(target_url, wait_until="networkidle", timeout=45000)
+            load_ms = int((time.time() - t0) * 1000)
+            human_delay(0.8, 1.4)
+            console.push_feed("LOAD", f"{load_ms} ms | {len(network_calls)} requests", "green")
+            console.set_step("desktop", "done", f"Desktop ({load_ms} ms)")
+
+            console.set_step("dom", "running", "Scanning CSS, SVG & SEO")
+            console.push_code("dom_metrics = page.evaluate(extract_css_svg_seo)", "blue")
+
+            dom_metrics = page.evaluate(
+                """() => {
+                    const scripts = Array.from(document.querySelectorAll('script')).map(s => ({
+                        src: s.src || 'inline',
+                        defer: Boolean(s.defer || s.async),
+                        snippet: s.src ? '' : (s.textContent || '').slice(0, 500)
+                    }));
+
+                    const stylesheets = [];
+                    const keyframes = [];
+                    const mediaQueries = [];
+                    for (const sheet of Array.from(document.styleSheets)) {
+                        try {
+                            stylesheets.push({
+                                href: sheet.href || 'inline-style',
+                                rulesCount: sheet.cssRules ? sheet.cssRules.length : 0
+                            });
+                            if (sheet.cssRules) {
+                                for (const rule of Array.from(sheet.cssRules)) {
+                                    if (rule.type === CSSRule.KEYFRAMES_RULE) {
+                                        keyframes.push(rule.cssText.slice(0, 450));
+                                    } else if (rule.type === CSSRule.MEDIA_RULE) {
+                                        mediaQueries.push(rule.conditionText || '');
+                                    }
+                                }
+                            }
+                        } catch (e) {
+                            stylesheets.push({ href: sheet.href || 'cross-origin', rulesCount: -1 });
+                        }
+                    }
+
+                    const colorCounts = {};
+                    const fontSet = new Set();
+                    for (const el of Array.from(document.querySelectorAll('*')).slice(0, 220)) {
+                        const cs = getComputedStyle(el);
+                        [cs.color, cs.backgroundColor].forEach(c => {
+                            if (c && c !== 'rgba(0, 0, 0, 0)' && c !== 'transparent') {
+                                colorCounts[c] = (colorCounts[c] || 0) + 1;
+                            }
+                        });
+                        if (cs.fontFamily) fontSet.add(cs.fontFamily.split(',')[0].replace(/['"]/g, '').trim());
+                    }
+
+                    const topColors = Object.entries(colorCounts)
+                        .sort((a, b) => b[1] - a[1])
+                        .slice(0, 10)
+                        .map(([color, count]) => ({ color, count }));
+
+                    const imgs = Array.from(document.querySelectorAll('img'));
+                    const missingAltCount = imgs.filter(img => !(img.getAttribute('alt') || '').trim()).length;
+                    const svgs = Array.from(document.querySelectorAll('svg'))
+                        .slice(0, 10)
+                        .map(s => s.outerHTML.slice(0, 2500));
+
+                    const seo = {
+                        titleLength: (document.title || '').length,
+                        metaDescription: document.querySelector('meta[name="description"]')?.getAttribute('content') || '',
+                        viewportMeta: document.querySelector('meta[name="viewport"]')?.getAttribute('content') || '',
+                        ogTitle: document.querySelector('meta[property="og:title"]')?.getAttribute('content') || '',
+                        h1Count: document.querySelectorAll('h1').length,
+                        totalImages: imgs.length,
+                        missingAltCount,
+                        totalScripts: scripts.length,
+                        totalStylesheets: stylesheets.length,
+                    };
+
+                    const headerEl = document.querySelector('header, nav');
+                    return {
+                        title: document.title,
+                        seo,
+                        scripts: scripts.slice(0, 30),
+                        stylesheets: stylesheets.slice(0, 20),
+                        keyframes: keyframes.slice(0, 12),
+                        mediaQueries: Array.from(new Set(mediaQueries)).slice(0, 12),
+                        topColors,
+                        fonts: Array.from(fontSet).slice(0, 8),
+                        svgs,
+                        headerHtml: headerEl ? headerEl.outerHTML.slice(0, 4500) : '',
+                        bodySnippet: document.body ? document.body.innerHTML.slice(0, 7000) : ''
+                    };
+                }"""
+            )
+
+            desktop_png = page.screenshot(full_page=True)
+            seo_d = dom_metrics.get("seo", {})
+            console.push_feed(
+                "DOM / SEO",
+                f"JS: {seo_d.get('totalScripts', 0)} | CSS: {seo_d.get('totalStylesheets', 0)} | Missing Alt: {seo_d.get('missingAltCount', 0)} | SVG: {len(dom_metrics.get('svgs', []))}",
+                "green" if seo_d.get("missingAltCount", 0) == 0 else "red",
+            )
+            console.set_step("dom", "done", "Assets & SEO Scanned")
+
+            console.set_step("mobile", "running", "Mobile (390x844)")
+            console.push_code("page.set_viewport_size({'width': 390, 'height': 844})", "blue")
+            page.set_viewport_size({"width": 390, "height": 844})
+            human_delay(0.5, 0.9)
+            mobile_overflow = page.evaluate(
+                "() => document.documentElement.scrollWidth > window.innerWidth"
+            )
+            mobile_png = page.screenshot(full_page=False)
+            console.push_feed(
+                "MOBILE",
+                "Overflow detected" if mobile_overflow else "Clean 390px layout",
+                "red" if mobile_overflow else "green",
+            )
+            console.set_step("mobile", "done", "Mobile Checked")
+        finally:
+            context.close()
+            browser.close()
+
+    return {
+        "url": target_url,
+        "load_ms": load_ms,
+        "mobile_overflow": mobile_overflow,
+        "network_calls": network_calls[:60],
+        "dom_metrics": dom_metrics,
+        "desktop_screenshot": desktop_png,
+        "mobile_screenshot": mobile_png,
+    }
+
+
+def analyze_design_with_gemini_pro(
+    api_key: str,
+    artifacts: Dict[str, Any],
+    user_command: str,
+    code_format: str,
+) -> Dict[str, Any]:
+    client = get_gemini_client(api_key)
+    dom = artifacts["dom_metrics"]
+
+    payload_summary = json.dumps(
+        {
+            "url": artifacts["url"],
+            "load_ms": artifacts["load_ms"],
+            "mobile_overflow": artifacts["mobile_overflow"],
+            "title": dom.get("title"),
+            "seo": dom.get("seo"),
+            "scripts": dom.get("scripts"),
+            "stylesheets": dom.get("stylesheets"),
+            "keyframes": dom.get("keyframes"),
+            "mediaQueries": dom.get("mediaQueries"),
+            "topColors": dom.get("topColors"),
+            "fonts": dom.get("fonts"),
+            "network_calls": artifacts.get("network_calls"),
+            "headerHtml": dom.get("headerHtml"),
+            "bodySnippet": dom.get("bodySnippet"),
+        },
+        ensure_ascii=False,
+    )
+
+    system_instruction = (
+        "You are a senior Web Architect, CSS Design Expert, and SEO Auditor. "
+        "Reply in concise, clear English using ASCII digits (0-9) only. "
+        f"Code format: {code_format}."
+    )
+
+    prompt = f"""
+Command: "{user_command}"
+Target Code Format: "{code_format}"
+
+Website data:
+{payload_summary[:26000]}
+
+Desktop (first image) and Mobile (second image) screenshots attached.
+Return valid JSON only:
+{{
+  "overview": "concise 1-2 line overview",
+  "tech_stack": [
+    {{
+      "technology": "name",
+      "category": "type",
+      "role": "short role"
+    }}
+  ],
+  "js_logic": "concise JS logic summary",
+  "api_network": "concise API/network summary",
+  "css_animation": "concise CSS & animation summary",
+  "responsive_mobile": "concise desktop vs mobile summary",
+  "seo_performance": "concise speed & SEO summary",
+  "reusable_code": {{
+    "html": "clean HTML/JSX ({code_format})",
+    "css": "clean CSS",
+    "js": "clean JS"
+  }}
+}}
+"""
+    desktop_part = types.Part.from_bytes(data=artifacts["desktop_screenshot"], mime_type="image/png")
+    mobile_part = types.Part.from_bytes(data=artifacts["mobile_screenshot"], mime_type="image/png")
+
+    response = client.models.generate_content(
+        model="gemini-2.5-pro",
+        contents=[prompt, desktop_part, mobile_part],
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            response_mime_type="application/json",
+            temperature=0.25,
+        ),
+    )
+    return normalize_digits_deep(extract_json_block(response.text or "{}"))
+
+
+def build_report_md(url: str, analysis: Dict[str, Any]) -> str:
+    lines = [
+        "# PCS SUPER BOT — X-Ray Report",
+        f"**URL:** {url}",
+        f"**Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        "",
+        "## 1. Overview",
+        analysis.get("overview", ""),
+        "",
+        "## 2. Tech Stack",
+        "| Technology | Category | Role |",
+        "|---|---|---|",
+    ]
+    for item in analysis.get("tech_stack", []):
+        lines.append(
+            f"| {item.get('technology', '')} | {item.get('category', '')} | {item.get('role', '')} |"
+        )
+    code = analysis.get("reusable_code", {})
+    lines.extend([
+        "",
+        "## 3. JavaScript Logic",
+        analysis.get("js_logic", ""),
+        "",
+        "## 4. Network & API",
+        analysis.get("api_network", ""),
+        "",
+        "## 5. CSS & Animations",
+        analysis.get("css_animation", ""),
+        "",
+        "## 6. Desktop vs Mobile",
+        analysis.get("responsive_mobile", ""),
+        "",
+        "## 7. Speed & SEO",
+        analysis.get("seo_performance", ""),
+        "",
+        "## 8. Code",
+        f"```html\n{code.get('html', '')}\n```",
+        f"```css\n{code.get('css', '')}\n```",
+        f"```javascript\n{code.get('js', '')}\n```",
+    ])
+    return to_english_digits("\n".join(lines))
+
+
+def build_design_zip_bytes(
+    url: str,
+    artifacts: Dict[str, Any],
+    analysis: Dict[str, Any],
+) -> bytes:
+    buf = io.BytesIO()
+    code = analysis.get("reusable_code", {})
+    dom = artifacts.get("dom_metrics", {})
+    colors = dom.get("topColors", [])
+    fonts = dom.get("fonts", [])
+
+    tokens_lines = [":root {"]
+    for idx, c in enumerate(colors, start=1):
+        tokens_lines.append(f"  --pcs-color-{idx}: {c['color']};")
+    if fonts:
+        tokens_lines.append(f"  --pcs-font-primary: '{fonts[0]}', sans-serif;")
+    tokens_lines.append("}")
+    tokens_css = "\n".join(tokens_lines)
+
+    index_html = (
+        f"<!DOCTYPE html>\n<html lang='en'>\n<head>\n<meta charset='UTF-8' />\n"
+        f"<meta name='viewport' content='width=device-width, initial-scale=1.0' />\n"
+        f"<link rel='stylesheet' href='tokens.css' />\n"
+        f"<link rel='stylesheet' href='styles.css' />\n</head>\n<body>\n"
+        f"{code.get('html', '')}\n<script src='script.js'></script>\n</body>\n</html>"
+    )
+
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("index.html", index_html)
+        zf.writestr("tokens.css", tokens_css)
+        zf.writestr("styles.css", code.get("css", ""))
+        zf.writestr("script.js", code.get("js", ""))
+        zf.writestr("xray_report.md", build_report_md(url, analysis))
+        for idx, svg in enumerate(dom.get("svgs", []), start=1):
+            zf.writestr(f"assets/icon_{idx}.svg", svg)
+
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def check_url_live(url: str) -> Tuple[bool, int]:
+    try:
+        req = urllib.request.Request(
+            url,
+            method="HEAD",
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return 200 <= resp.status < 405, int(resp.status)
+    except Exception:
+        try:
+            req = urllib.request.Request(
+                url,
+                method="GET",
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return 200 <= resp.status < 430, int(resp.status)
+        except Exception:
+            return False, 0
+
+
+def find_reference_sites_live(
+    api_key: str,
+    query: str,
+    region: str,
+    style: str,
+    console: LiveHackerConsole,
+) -> Dict[str, Any]:
+    client = get_gemini_client(api_key)
+    console.set_step("search", "running", f"Searching: {query}")
+    console.push_code("client.models.generate_content(model='gemini-2.5-flash', tools=[GoogleSearch])", "blue")
+    console.push_feed("SEARCH", f"Query: {query} ({region})", "blue")
+
+    prompt = f"""
+You are a Web Design Curator. The category may be in Marathi, Hindi, or English (e.g. 'दवाखाना' = Hospital/Clinic).
+Find 6 to 8 real, live, well-designed websites for category: "{query}".
+Region focus: {region}. Design style: {style}.
+Return ONLY valid JSON in concise English with ASCII digits (0-9):
+{{
+  "normalized_category": "Short English category",
+  "sites": [
+    {{
+      "name": "Official Website Name",
+      "url": "https://official-domain.com/",
+      "style_tag": "2-word style",
+      "best_section": "Best section to inspect",
+      "primary_colors": ["#0E7490", "#0F172A"],
+      "design_score": 92,
+      "highlight": "Short 1-line summary of what makes the design strong."
+    }}
+  ]
+}}
+"""
+    resp = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+            temperature=0.2,
+        ),
+    )
+    parsed = normalize_digits_deep(extract_json_block(resp.text or "{}"))
+    sites = parsed.get("sites", []) if isinstance(parsed, dict) else []
+    console.set_step("search", "done", f"{len(sites)} sites found")
+
+    console.set_step("verify", "running", "Verifying live HTTP status")
+    console.push_code("results = [check_url_live(s['url']) for s in sites]", "green")
+    verified: List[Dict[str, Any]] = []
+    for item in sites[:8]:
+        url = normalize_url(str(item.get("url", "")))
+        if not url:
+            continue
+        is_live, code = check_url_live(url)
+        item["url"] = url
+        item["live_status"] = "LIVE" if is_live else "CHECK"
+        item["http_code"] = code
+        console.push_feed(
+            f"HTTP {code}" if is_live else "CHECK",
+            f"{item.get('name', url)} -> {'Live' if is_live else 'Unreachable'}",
+            "green" if is_live else "red",
+        )
+        verified.append(item)
+    console.set_step("verify", "done", f"{sum(1 for s in verified if s['live_status'] == 'LIVE')}/{len(verified)} live")
+    return {
+        "normalized_category": parsed.get("normalized_category", query) if isinstance(parsed, dict) else query,
+        "sites": verified,
+    }
+
+
+def audit_my_site_design(
+    api_key: str,
+    input_mode: str,
+    site_url: str,
+    raw_html: str,
+    category: str,
+    reference_url: str,
+    console: LiveHackerConsole,
+) -> Dict[str, Any]:
+    client = get_gemini_client(api_key)
+    console.set_step("load", "running", site_url if input_mode == "URL" else "Local HTML")
+    html_content = raw_html
+    source_label = "Local HTML"
+
+    if input_mode == "URL":
+        target = normalize_url(site_url)
+        if not target:
+            raise ValueError("Enter a valid URL (including http://localhost:... if local).")
+        source_label = target
+        console.push_code(f"page.goto('{target}', wait_until='networkidle')", "blue")
+        console.push_feed("VISIT", f"Visiting {target} via Playwright", "blue")
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            page.goto(target, wait_until="domcontentloaded", timeout=45000)
+            human_delay(0.8, 1.4)
+            html_content = page.content()
+            browser.close()
+    console.set_step("load", "done", f"{len(html_content)} bytes loaded")
+
+    console.set_step("inspect", "running", "Scanning DOM sections & styles")
+    soup = BeautifulSoup(html_content or "", "html.parser")
+    sections = []
+    for tag, label in [("header", "Header"), ("nav", "Navigation"), ("main", "Main"), ("section", "Sections"), ("form", "Forms"), ("footer", "Footer")]:
+        if soup.find(tag):
+            sections.append(label)
+    console.push_feed("DOM", f"Detected sections: {', '.join(sections) or 'body'}", "green")
+    console.set_step("inspect", "done", f"{len(sections)} sections")
+
+    console.set_step("advise", "running", "Generating Style, Color & Animation Plan")
+    console.push_code("client.models.generate_content(model='gemini-2.5-pro', schema='design_audit')", "blue")
+    prompt = f"""
+You are a Senior UI/UX Designer & CSS Architect.
+Target: {source_label}
+Category: {category}
+Reference URL: {reference_url or 'None'}
+Detected sections: {sections}
+
+HTML snippet:
+{(html_content or '')[:14000]}
+
+Return valid JSON in concise English using ASCII digits (0-9):
+{{
+  "overall_score": 55,
+  "color_score": 50,
+  "layout_score": 60,
+  "issues_count": 4,
+  "recommended_palette": [
+    {{"role": "Primary", "hex": "#0E7490", "usage": "Header & CTA"}}
+  ],
+  "recommended_fonts": {{"heading": "Plus Jakarta Sans", "body": "Inter"}},
+  "section_advice": [
+    {{
+      "section": "Header",
+      "selector": "header, nav",
+      "priority": "High",
+      "issue": "Short issue",
+      "recommended_style": "Exact layout/spacing style",
+      "recommended_colors": ["#0F172A", "#0E7490"],
+      "recommended_animation": "Exact transition or @keyframes",
+      "css_snippet": "header {{ ... }}"
+    }}
+  ],
+  "upgrade_css": "Complete drop-in CSS with :root variables and @keyframes",
+  "preview_html": "Clean semantic body HTML showcasing the upgraded design"
+}}
+"""
+    resp = client.models.generate_content(
+        model="gemini-2.5-pro",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.2,
+        ),
+    )
+    result = normalize_digits_deep(extract_json_block(resp.text or "{}"))
+    result["source_label"] = source_label
+    result["category"] = category
+    console.push_feed("SCORE", f"Overall: {result.get('overall_score', 0)}/100", "green")
+    console.set_step("advise", "done", "Upgrade CSS & Preview Ready")
+    return result
+
+
+def main_mode_options() -> List[str]:
+    return [
+        "1. Data & Excel Extractor",
+        "2. Tech & Design X-Ray",
+        "3. Reference Site Finder",
+        "4. My Site Design Advisor",
+    ]
+
+
+def build_advisor_md(report: Dict[str, Any]) -> str:
+    lines = [
+        "# PCS SUPER BOT — Design Upgrade Report",
+        f"**Target:** {report.get('source_label', '')}",
+        f"**Category:** {report.get('category', '')}",
+        f"**Overall Score:** {report.get('overall_score', 0)}/100",
+        "",
+        "## Section Plan",
+        "| Section | Selector | Priority | Style | Animation |",
+        "|---|---|---|---|---|",
+    ]
+    for item in report.get("section_advice", []):
+        lines.append(
+            f"| {item.get('section', '')} | `{item.get('selector', '')}` | {item.get('priority', '')} | {item.get('recommended_style', '')} | {item.get('recommended_animation', '')} |"
+        )
+    lines.extend(["", "## Upgrade CSS", "```css", report.get("upgrade_css", ""), "```"])
+    return to_english_digits("\n".join(lines))
+
+
+def main() -> None:
+    st.markdown(
+        """
+        <div class="pcs-header">
+            <div class="pcs-title">PCS <span class="pcs-green">SUPER</span> BOT</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    with st.sidebar:
+        st.header("Settings")
+        env_key = os.environ.get("GEMINI_API_KEY", "")
+        api_key = st.text_input("Gemini API Key", value=env_key, type="password")
+
+        st.divider()
+        st.subheader("Profiles")
+        profiles = load_profiles()
+        if profiles:
+            prof_names = ["Select Profile"] + [p["name"] for p in profiles]
+            chosen = st.selectbox("Load Profile", prof_names)
+            if chosen != "Select Profile":
+                matched = next((p for p in profiles if p["name"] == chosen), None)
+                if matched:
+                    st.session_state["portal_url_input"] = matched.get("url", "")
+                    st.session_state["extractor_cmd_input"] = matched.get("command", "")
+                    if st.button("Delete Profile", use_container_width=True):
+                        delete_profile(chosen)
+                        st.rerun()
+        else:
+            st.caption("None")
+
+    mode_options = main_mode_options()
+    default_mode_idx = st.session_state.get("selected_mode_idx", 0)
+    mode = st.selectbox(
+        "Mode",
+        options=mode_options,
+        index=default_mode_idx,
+    )
+
+    if mode.startswith("1."):
+        st.subheader("Data & Excel Extractor")
+
+        col1, col2 = st.columns([2, 1])
+        with col1:
+            portal_url = st.text_input(
+                "Portal URL / JSON API",
+                key="portal_url_input",
+                placeholder="https://src.udiseplus.gov.in/",
+            )
+        with col2:
+            use_persistent = st.checkbox("Save Login Session", value=True)
+
+        voice_col, save_col = st.columns([2, 1])
+        with voice_col:
+            voice_audio = st.audio_input("Voice Command")
+            if voice_audio is not None and api_key.strip():
+                if st.button("Transcribe Voice"):
+                    try:
+                        transcribed = transcribe_voice_command(api_key, voice_audio.getvalue())
+                        if transcribed:
+                            st.session_state["extractor_cmd_input"] = transcribed
+                            st.rerun()
+                    except Exception as exc:
+                        st.error(f"Error: {exc}")
+
+        marathi_command = st.text_area(
+            "Command",
+            key="extractor_cmd_input",
+            value=st.session_state.get(
+                "extractor_cmd_input",
+                "Extract school names, UDISE codes, and mobile numbers from all blocks and clusters",
+            ),
+            height=80,
+        )
+
+        with save_col:
+            new_prof_name = st.text_input("Profile Name", placeholder="SARAL Pune")
+            if st.button("Save Profile", use_container_width=True):
+                if new_prof_name.strip() and portal_url.strip():
+                    save_profile({
+                        "name": new_prof_name.strip(),
+                        "url": portal_url.strip(),
+                        "command": marathi_command.strip(),
+                    })
+                    st.success("Profile saved.")
+                    st.rerun()
+
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            login_wait = st.number_input("Login Wait (sec)", min_value=0, max_value=180, value=20, step=5)
+        with c2:
+            max_opts = st.number_input("Max Dropdown Options", min_value=1, max_value=100, value=5)
+        with c3:
+            max_pages = st.number_input("Max Pages", min_value=1, max_value=100, value=5)
+        with c4:
+            enable_sniffer = st.checkbox("JSON Sniffer", value=True)
+
+        existing_cp = load_checkpoint(portal_url) if portal_url.strip() else None
+        resume_cp = False
+        if existing_cp:
+            st.info(f"Checkpoint found ({len(existing_cp.get('records', []))} rows).")
+            cp_c1, cp_c2 = st.columns(2)
+            with cp_c1:
+                resume_cp = st.checkbox("Auto-Resume", value=True)
+            with cp_c2:
+                if st.button("Clear Checkpoint"):
+                    clear_checkpoint(portal_url)
+                    st.rerun()
+
+        btn_l, btn_r = st.columns(2)
+        with btn_l:
+            if st.button("1. Open Login Browser", use_container_width=True):
+                if not portal_url.strip():
+                    st.warning("Enter a URL.")
+                else:
+                    with st.spinner("Waiting for browser close..."):
+                        try:
+                            open_login_browser_session(portal_url)
+                            st.success("Session saved.")
+                        except Exception as exc:
+                            st.error(f"Error: {exc}")
+
+        with btn_r:
+            start_extract = st.button("2. Extract Data", type="primary", use_container_width=True)
+
+        if start_extract:
+            if not api_key.strip():
+                st.error("Enter GEMINI_API_KEY in sidebar.")
+            elif not portal_url.strip():
+                st.warning("Enter a URL.")
+            else:
+                prog_bar = st.progress(0.0, text="Starting...")
+                live_console = LiveHackerConsole(
+                    "DATA EXTRACTOR TERMINAL",
+                    [
+                        ("launch", "Connect Portal"),
+                        ("plan", "Scan Selectors"),
+                        ("extract", "Capture Rows"),
+                        ("hygiene", "Validate & Build Excel"),
+                    ],
+                )
+
+                def update_prog(val: float, label: str) -> None:
+                    prog_bar.progress(min(max(val, 0.0), 1.0), text=to_english_digits(label))
+
+                try:
+                    outcome = run_data_extractor(
+                        url=portal_url,
+                        user_command=marathi_command,
+                        api_key=api_key,
+                        use_persistent_session=use_persistent,
+                        wait_for_login_sec=int(login_wait),
+                        max_options_per_level=int(max_opts),
+                        max_pages=int(max_pages),
+                        resume_from_checkpoint=resume_cp,
+                        enable_json_sniffer=enable_sniffer,
+                        console=live_console,
+                        progress_cb=update_prog,
+                    )
+                    st.session_state["extracted_outcome"] = outcome
+                except Exception as exc:
+                    st.error(f"Error: {exc}")
+
+        if "extracted_outcome" in st.session_state:
+            outcome = st.session_state["extracted_outcome"]
+            df_result: pd.DataFrame = outcome["df"]
+            hygiene: Dict[str, int] = outcome["hygiene"]
+
+            udise_cls = "pcs-red" if hygiene.get("invalid_udise", 0) > 0 else "pcs-green"
+            mob_cls = "pcs-red" if hygiene.get("invalid_mobile", 0) > 0 else "pcs-green"
+            st.markdown(
+                f"""
+                <div class="pcs-kpi-grid">
+                    <div class="pcs-kpi-card">
+                        <div class="pcs-kpi-label">Valid Rows</div>
+                        <div class="pcs-kpi-value pcs-green">{hygiene.get('valid_rows', 0)}</div>
+                    </div>
+                    <div class="pcs-kpi-card">
+                        <div class="pcs-kpi-label">Duplicates Removed</div>
+                        <div class="pcs-kpi-value pcs-blue">{hygiene.get('duplicates_removed', 0)}</div>
+                    </div>
+                    <div class="pcs-kpi-card">
+                        <div class="pcs-kpi-label">Invalid UDISE</div>
+                        <div class="pcs-kpi-value {udise_cls}">{hygiene.get('invalid_udise', 0)}</div>
+                    </div>
+                    <div class="pcs-kpi-card">
+                        <div class="pcs-kpi-label">Invalid Mobile</div>
+                        <div class="pcs-kpi-value {mob_cls}">{hygiene.get('invalid_mobile', 0)}</div>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            if df_result.empty:
+                st.warning("No rows found.")
+            else:
+                st.dataframe(df_result, use_container_width=True)
+
+                excel_bytes = dataframe_to_multisheet_excel(df_result, hygiene)
+                tsv_text = df_result.to_csv(sep="\t", index=False)
+
+                dl1, dl2 = st.columns(2)
+                with dl1:
+                    st.download_button(
+                        label="Download Excel (.xlsx)",
+                        data=excel_bytes,
+                        file_name=f"pcs_multisheet_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        type="primary",
+                        use_container_width=True,
+                    )
+                with dl2:
+                    st.download_button(
+                        label="Download TSV (.tsv)",
+                        data=tsv_text.encode("utf-8"),
+                        file_name="pcs_google_sheets.tsv",
+                        mime="text/tab-separated-values",
+                        use_container_width=True,
+                    )
+
+                with st.expander("Google Sheets Webhook"):
+                    webhook_url = st.text_input("Webhook URL")
+                    if st.button("Push to Sheets") and webhook_url.strip():
+                        try:
+                            ok, msg = push_to_google_apps_script(webhook_url, df_result)
+                            if ok:
+                                st.success(f"Uploaded ({msg}).")
+                            else:
+                                st.error(f"Failed: {msg}")
+                        except Exception as exc:
+                            st.error(f"Error: {exc}")
+
+            if outcome.get("pdf_links"):
+                with st.expander(f"PDF Links ({len(outcome['pdf_links'])})"):
+                    for link in outcome["pdf_links"]:
+                        st.write(link)
+
+    elif mode.startswith("2."):
+        st.subheader("Tech & Design X-Ray")
+
+        u_col, fmt_col = st.columns([2, 1])
+        with u_col:
+            target_site_url = st.text_input(
+                "Website URL",
+                value=st.session_state.get("xray_prefill_url", ""),
+                placeholder="https://example.com",
+            )
+        with fmt_col:
+            code_format = st.selectbox(
+                "Code Format",
+                options=["HTML + CSS + JS", "Tailwind CSS", "React (.tsx)"],
+            )
+
+        voice_xray = st.audio_input("Voice Command")
+        if voice_xray is not None and api_key.strip():
+            if st.button("Transcribe Voice"):
+                try:
+                    txt = transcribe_voice_command(api_key, voice_xray.getvalue())
+                    if txt:
+                        st.session_state["xray_cmd_input"] = txt
+                        st.rerun()
+                except Exception as exc:
+                    st.error(f"Error: {exc}")
+
+        design_command = st.text_area(
+            "Command",
+            key="xray_cmd_input",
+            value=st.session_state.get(
+                "xray_cmd_input",
+                "Analyze tech stack, JS logic, API calls, CSS animations, and extract header code",
+            ),
+            height=80,
+        )
+
+        if st.button("Run X-Ray", type="primary", use_container_width=True):
+            if not api_key.strip():
+                st.error("Enter GEMINI_API_KEY in sidebar.")
+            elif not target_site_url.strip():
+                st.warning("Enter a URL.")
+            else:
+                prog = st.progress(0.15, text="Scanning...")
+                xray_console = LiveHackerConsole(
+                    "DESIGN X-RAY TERMINAL",
+                    [
+                        ("desktop", "Desktop (1440x900)"),
+                        ("dom", "CSS, SVG & SEO"),
+                        ("mobile", "Mobile (390x844)"),
+                        ("ai", "AI Analysis & Code"),
+                    ],
+                )
+
+                try:
+                    artifacts = collect_xray_artifacts(target_site_url, xray_console)
+                    prog.progress(0.6, text="Analyzing...")
+                    xray_console.set_step("ai", "running", "Running Gemini 2.5 Pro")
+                    xray_console.push_code(f"analysis = gemini_2_5_pro.analyze(fmt='{code_format}')", "blue")
+                    analysis = analyze_design_with_gemini_pro(api_key, artifacts, design_command, code_format)
+                    tech_count = len(analysis.get("tech_stack", []))
+                    xray_console.push_feed("AI", f"{tech_count} items + {code_format} ready", "green")
+                    xray_console.set_step("ai", "done", "Ready")
+                    st.session_state["xray_artifacts"] = artifacts
+                    st.session_state["xray_analysis"] = analysis
+                    st.session_state["xray_url"] = target_site_url
+                    prog.progress(1.0, text="Completed")
+                except Exception as exc:
+                    xray_console.set_step("ai", "error", str(exc))
+                    xray_console.push_feed("ERROR", str(exc), "red")
+                    st.error(f"Error: {exc}")
+
+        if "xray_analysis" in st.session_state:
+            analysis = st.session_state["xray_analysis"]
+            artifacts = st.session_state["xray_artifacts"]
+            dom_metrics = artifacts["dom_metrics"]
+            seo = dom_metrics.get("seo", {})
+
+            alt_cls = "pcs-red" if seo.get("missingAltCount", 0) > 0 else "pcs-green"
+            ovf_cls = "pcs-red" if artifacts.get("mobile_overflow") else "pcs-green"
+            ovf_txt = "Yes" if artifacts.get("mobile_overflow") else "No"
+            st.markdown(
+                f"""
+                <div class="pcs-kpi-grid">
+                    <div class="pcs-kpi-card">
+                        <div class="pcs-kpi-label">Load Time</div>
+                        <div class="pcs-kpi-value pcs-green">{artifacts.get('load_ms', 0)} ms</div>
+                    </div>
+                    <div class="pcs-kpi-card">
+                        <div class="pcs-kpi-label">Scripts</div>
+                        <div class="pcs-kpi-value pcs-blue">{seo.get('totalScripts', 0)}</div>
+                    </div>
+                    <div class="pcs-kpi-card">
+                        <div class="pcs-kpi-label">Missing Alt</div>
+                        <div class="pcs-kpi-value {alt_cls}">{seo.get('missingAltCount', 0)}</div>
+                    </div>
+                    <div class="pcs-kpi-card">
+                        <div class="pcs-kpi-label">Mobile Overflow</div>
+                        <div class="pcs-kpi-value {ovf_cls}">{ovf_txt}</div>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            tab_tech, tab_logic, tab_design, tab_seo, tab_code, tab_preview = st.tabs([
+                "Tech Stack",
+                "JS & API",
+                "Design",
+                "SEO",
+                "Code",
+                "Preview",
+            ])
+
+            with tab_tech:
+                tech_df = pd.DataFrame(analysis.get("tech_stack", []))
+                if not tech_df.empty:
+                    st.dataframe(tech_df, use_container_width=True)
+
+            with tab_logic:
+                st.write(analysis.get("js_logic", ""))
+                st.write(analysis.get("api_network", ""))
+
+            with tab_design:
+                st.write(analysis.get("css_animation", ""))
+                st.write(analysis.get("responsive_mobile", ""))
+                sc1, sc2 = st.columns(2)
+                with sc1:
+                    st.image(artifacts["desktop_screenshot"], caption="Desktop (1440x900)", use_container_width=True)
+                with sc2:
+                    st.image(artifacts["mobile_screenshot"], caption="Mobile (390x844)", use_container_width=True)
+
+            with tab_seo:
+                st.write(analysis.get("seo_performance", ""))
+
+            code_obj = analysis.get("reusable_code", {})
+            html_code = code_obj.get("html", "")
+            css_code = code_obj.get("css", "")
+            js_code = code_obj.get("js", "")
+
+            with tab_code:
+                st.code(html_code, language="html")
+                st.code(css_code, language="css")
+                st.code(js_code, language="javascript")
+
+            with tab_preview:
+                combined_html = (
+                    f"<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
+                    f"<style>{css_code}</style></head><body>{html_code}<script>{js_code}</script></body></html>"
+                )
+                components.html(combined_html, height=460, scrolling=True)
+
+            zip_bytes = build_design_zip_bytes(st.session_state.get("xray_url", ""), artifacts, analysis)
+            report_md = build_report_md(st.session_state.get("xray_url", ""), analysis)
+
+            dl1, dl2 = st.columns(2)
+            with dl1:
+                st.download_button(
+                    label="Design Kit (.zip)",
+                    data=zip_bytes,
+                    file_name="pcs_design_kit.zip",
+                    mime="application/zip",
+                    type="primary",
+                    use_container_width=True,
+                )
+            with dl2:
+                st.download_button(
+                    label="Report (.md)",
+                    data=report_md.encode("utf-8"),
+                    file_name="pcs_xray_report.md",
+                    mime="text/markdown",
+                    use_container_width=True,
+                )
+
+    elif mode.startswith("3."):
+        st.subheader("Reference Site Finder")
+        f1, f2, f3 = st.columns([2, 1, 1])
+        with f1:
+            finder_query = st.text_input(
+                "Website Type (English / Marathi)",
+                placeholder="Hospital, Clinic, School, Hotel...",
+            )
+        with f2:
+            finder_region = st.selectbox("Region", ["India + Top Global", "Global Only"])
+        with f3:
+            finder_style = st.selectbox("Style", ["All Styles", "Modern", "Minimal", "Bold"])
+
+        if st.button("Find Sites", type="primary", use_container_width=True):
+            if not api_key.strip():
+                st.error("Enter GEMINI_API_KEY in sidebar.")
+            elif not finder_query.strip():
+                st.warning("Enter a website type.")
+            else:
+                f_console = LiveHackerConsole(
+                    "REFERENCE SITE FINDER TERMINAL",
+                    [("search", "Live Web Search"), ("verify", "Check Live HTTP Status")],
+                )
+                try:
+                    found = find_reference_sites_live(
+                        api_key, finder_query, finder_region, finder_style, f_console
+                    )
+                    st.session_state["finder_result"] = found
+                except Exception as exc:
+                    f_console.push_feed("ERROR", str(exc), "red")
+                    st.error(f"Error: {exc}")
+
+        if "finder_result" in st.session_state:
+            found = st.session_state["finder_result"]
+            sites = found.get("sites", [])
+            for idx, s in enumerate(sites):
+                with st.container(border=True):
+                    c1, c2 = st.columns([3, 1])
+                    with c1:
+                        st.markdown(f"**{s.get('name', '')}** · `{s.get('style_tag', '')}` · **{s.get('design_score', 90)}/100**")
+                        st.write(f"{s.get('url', '')} — {s.get('highlight', '')}")
+                        st.caption(f"Best Section: {s.get('best_section', '')} | Status: {s.get('live_status', 'CHECK')}")
+                    with c2:
+                        if st.button("X-Ray", key=f"xray_jump_{idx}", use_container_width=True):
+                            st.session_state["xray_prefill_url"] = s.get("url", "")
+                            st.session_state["selected_mode_idx"] = 1
+                            st.rerun()
+                        if st.button("Use as Ref", key=f"adv_jump_{idx}", use_container_width=True):
+                            st.session_state["advisor_prefill_ref"] = s.get("url", "")
+                            st.session_state["advisor_prefill_cat"] = found.get("normalized_category", "")
+                            st.session_state["selected_mode_idx"] = 3
+                            st.rerun()
+
+    else:
+        st.subheader("My Site Design Advisor")
+        input_mode = st.radio("Source", ["URL", "Paste / Upload HTML"], horizontal=True)
+        site_url = ""
+        raw_html = ""
+        if input_mode == "URL":
+            site_url = st.text_input("My Website URL (Live or http://localhost:...)", placeholder="http://localhost:5500")
+        else:
+            uploaded = st.file_uploader("Upload .html", type=["html", "htm"])
+            default_html = uploaded.getvalue().decode("utf-8", errors="ignore") if uploaded else ""
+            raw_html = st.text_area("HTML / CSS Code", value=default_html, height=160)
+
+        a1, a2 = st.columns(2)
+        with a1:
+            adv_cat = st.text_input(
+                "Site Category",
+                value=st.session_state.get("advisor_prefill_cat", "Hospital / Clinic"),
+            )
+        with a2:
+            adv_ref = st.text_input(
+                "Reference Site URL (Optional)",
+                value=st.session_state.get("advisor_prefill_ref", ""),
+            )
+
+        if st.button("Analyze My Site", type="primary", use_container_width=True):
+            if not api_key.strip():
+                st.error("Enter GEMINI_API_KEY in sidebar.")
+            else:
+                a_console = LiveHackerConsole(
+                    "DESIGN ADVISOR TERMINAL",
+                    [
+                        ("load", "Load Website / HTML"),
+                        ("inspect", "Scan Sections & Styles"),
+                        ("advise", "Generate Style, Color & Animation Plan"),
+                    ],
+                )
+                try:
+                    audit_res = audit_my_site_design(
+                        api_key, input_mode, site_url, raw_html, adv_cat, adv_ref, a_console
+                    )
+                    st.session_state["advisor_result"] = audit_res
+                except Exception as exc:
+                    a_console.push_feed("ERROR", str(exc), "red")
+                    st.error(f"Error: {exc}")
+
+        if "advisor_result" in st.session_state:
+            rep = st.session_state["advisor_result"]
+            st.markdown(
+                f"""
+                <div class="pcs-kpi-grid">
+                    <div class="pcs-kpi-card"><div class="pcs-kpi-label">Design Score</div><div class="pcs-kpi-value pcs-blue">{rep.get('overall_score', 0)}/100</div></div>
+                    <div class="pcs-kpi-card"><div class="pcs-kpi-label">Color Score</div><div class="pcs-kpi-value pcs-green">{rep.get('color_score', 0)}/100</div></div>
+                    <div class="pcs-kpi-card"><div class="pcs-kpi-label">Layout Score</div><div class="pcs-kpi-value pcs-blue">{rep.get('layout_score', 0)}/100</div></div>
+                    <div class="pcs-kpi-card"><div class="pcs-kpi-label">Issues</div><div class="pcs-kpi-value pcs-red">{rep.get('issues_count', 0)}</div></div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            t_sec, t_pal, t_css, t_prev = st.tabs(["Section Plan", "Colors & Fonts", "Upgrade CSS", "Live Preview"])
+            with t_sec:
+                sec_df = pd.DataFrame(rep.get("section_advice", []))
+                if not sec_df.empty:
+                    st.dataframe(sec_df, use_container_width=True)
+            with t_pal:
+                pal_df = pd.DataFrame(rep.get("recommended_palette", []))
+                if not pal_df.empty:
+                    st.dataframe(pal_df, use_container_width=True)
+                st.write(rep.get("recommended_fonts", {}))
+            with t_css:
+                st.code(rep.get("upgrade_css", ""), language="css")
+            with t_prev:
+                prev_doc = f"<!DOCTYPE html><html><head><meta charset='UTF-8'><style>{rep.get('upgrade_css', '')}</style></head><body>{rep.get('preview_html', '')}</body></html>"
+                components.html(prev_doc, height=440, scrolling=True)
+
+            d1, d2 = st.columns(2)
+            with d1:
+                st.download_button(
+                    "Upgrade (.css)",
+                    data=rep.get("upgrade_css", "").encode("utf-8"),
+                    file_name="pcs_upgrade.css",
+                    mime="text/css",
+                    type="primary",
+                    use_container_width=True,
+                )
+            with d2:
+                st.download_button(
+                    "Report (.md)",
+                    data=build_advisor_md(rep).encode("utf-8"),
+                    file_name="pcs_design_audit.md",
+                    mime="text/markdown",
+                    use_container_width=True,
+                )
+
+
+if __name__ == "__main__":
+    main()
