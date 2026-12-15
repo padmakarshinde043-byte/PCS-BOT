@@ -6,11 +6,20 @@ import { ReferenceSiteFinderPanel } from './components/ReferenceSiteFinderPanel'
 import { DesignAdvisorPanel } from './components/DesignAdvisorPanel';
 import { PythonStudioView } from './components/PythonStudioView';
 import type { BotMode, PythonBundleResponse, WorkspaceView } from './types/bot';
+import bundledPythonCode from '../pcs_super_bot.py?raw';
+import bundledRequirementsTxt from '../requirements.txt?raw';
+
+const FALLBACK_PYTHON_BUNDLE: PythonBundleResponse = {
+  pythonCode: bundledPythonCode,
+  requirementsTxt: bundledRequirementsTxt,
+};
 
 export default function App() {
   const [activeView, setActiveView] = useState<WorkspaceView>('workspace');
   const [selectedMode, setSelectedMode] = useState<BotMode>('data_extractor');
-  const [pythonBundle, setPythonBundle] = useState<PythonBundleResponse | null>(null);
+  const [pythonBundle, setPythonBundle] = useState<PythonBundleResponse | null>(
+    FALLBACK_PYTHON_BUNDLE,
+  );
   const [downloadingPython, setDownloadingPython] = useState(false);
 
   const [xrayTargetUrl, setXrayTargetUrl] = useState<string>('');
@@ -21,14 +30,14 @@ export default function App() {
   useEffect(() => {
     let active = true;
     fetch('/api/python-bundle')
-      .then((res) => res.json())
-      .then((data: PythonBundleResponse) => {
-        if (active && data.pythonCode) {
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: PythonBundleResponse | null) => {
+        if (active && data?.pythonCode) {
           setPythonBundle(data);
         }
       })
       .catch(() => {
-        // Non-blocking background fetch
+        // Static hosting fallback already loaded
       });
     return () => {
       active = false;
@@ -50,11 +59,17 @@ export default function App() {
   async function ensureBundleAndDownload(kind: 'python' | 'requirements') {
     setDownloadingPython(true);
     try {
-      let bundle = pythonBundle;
-      if (!bundle) {
-        const res = await fetch('/api/python-bundle');
-        bundle = (await res.json()) as PythonBundleResponse;
-        setPythonBundle(bundle);
+      let bundle = pythonBundle || FALLBACK_PYTHON_BUNDLE;
+      if (!bundle.pythonCode) {
+        try {
+          const res = await fetch('/api/python-bundle');
+          if (res.ok) {
+            bundle = (await res.json()) as PythonBundleResponse;
+            setPythonBundle(bundle);
+          }
+        } catch {
+          bundle = FALLBACK_PYTHON_BUNDLE;
+        }
       }
       if (kind === 'python' && bundle.pythonCode) {
         triggerDownload(bundle.pythonCode, 'pcs_super_bot.py', 'text/x-python;charset=utf-8');
