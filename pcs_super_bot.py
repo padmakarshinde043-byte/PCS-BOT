@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 if sys.platform.startswith("win"):
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
-BOT_VERSION = "v2.7"
+BOT_VERSION = "v3.0"
 REPO_API_BASE = "https://api.github.com/repos/padmakarshinde043-byte/PCS-BOT/contents"
 REPO_RAW_BASE = "https://raw.githubusercontent.com/padmakarshinde043-byte/PCS-BOT/main"
 SESSION_DIR = os.path.abspath("./pcs_browser_session")
@@ -1231,11 +1231,62 @@ def parse_tables_with_bs4(
     return rows_out
 
 
+def _flatten_nested_hierarchy(
+    node: Any,
+    context_meta: Dict[str, str],
+    prefix_cols: Optional[List[str]] = None,
+    max_rows: int = 400,
+) -> List[Dict[str, Any]]:
+    """Flatten nested JSON dicts/lists (e.g. District -> Taluka -> Cluster -> Schools) into tabular rows."""
+    rows: List[Dict[str, Any]] = []
+    cols = list(prefix_cols or [])
+
+    if isinstance(node, list):
+        if (len(node) >= 2 and all(isinstance(x, dict) for x in node[:5])) or (
+            len(node) == 1 and isinstance(node[0], dict) and len(node[0]) >= 2
+        ):
+            for item in node[:max_rows]:
+                flat: Dict[str, Any] = dict(context_meta)
+                for k, v in item.items():
+                    flat[str(k)] = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+                rows.append(flat)
+            return rows
+        if len(node) >= 2 and all(isinstance(x, (str, int, float)) for x in node[:5]):
+            for item in node[:max_rows]:
+                rec: Dict[str, Any] = dict(context_meta)
+                for idx, pval in enumerate(cols, start=1):
+                    rec[f"Level_{idx}"] = pval
+                rec["Item"] = str(item)
+                rows.append(rec)
+            return rows
+
+    if isinstance(node, dict):
+        # Search for direct object list first
+        for val in node.values():
+            if isinstance(val, list) and (
+                (len(val) >= 2 and all(isinstance(x, dict) for x in val[:5]))
+                or (len(val) == 1 and isinstance(val[0], dict) and len(val[0]) >= 2)
+            ):
+                return _flatten_nested_hierarchy(val, context_meta, cols, max_rows)
+        # Try flattening nested dictionary hierarchy (depth >= 2)
+        if len(cols) < 4:
+            for k, val in node.items():
+                if len(rows) >= max_rows:
+                    break
+                if isinstance(val, (dict, list)):
+                    sub_rows = _flatten_nested_hierarchy(val, context_meta, [*cols, str(k)], max_rows - len(rows))
+                    rows.extend(sub_rows)
+    return rows[:max_rows]
+
+
 def extract_records_from_json_payload(payload: Any, context_meta: Dict[str, str]) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
 
     def inspect(node: Any) -> Optional[List[Dict[str, Any]]]:
-        if isinstance(node, list) and len(node) >= 2 and all(isinstance(x, dict) for x in node[:5]):
+        if isinstance(node, list) and (
+            (len(node) >= 2 and all(isinstance(x, dict) for x in node[:5]))
+            or (len(node) == 1 and isinstance(node[0], dict) and len(node[0]) >= 2)
+        ):
             return node
         if isinstance(node, dict):
             for val in node.values():
@@ -1251,7 +1302,270 @@ def extract_records_from_json_payload(payload: Any, context_meta: Dict[str, str]
             for k, v in item.items():
                 flat[str(k)] = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
             rows.append(flat)
-    return rows
+        return rows
+
+    # Fallback: flatten nested district/taluka/school style JSON dictionaries
+    return _flatten_nested_hierarchy(payload, context_meta, max_rows=250)
+
+
+def extract_records_from_text_payload(raw_text: str, context_meta: Dict[str, str]) -> List[Dict[str, Any]]:
+    """Decode JSON, JSONP, or Google Apps Script RPC/batchexecute text payloads."""
+    txt = (raw_text or "").strip()
+    if not txt or len(txt) < 15:
+        return []
+    if txt.startswith(")]}'"):
+        txt = txt.split("\n", 1)[1].strip() if "\n" in txt else txt[4:].strip()
+    try:
+        parsed = json.loads(txt)
+        if isinstance(parsed, (dict, list)):
+            recs = extract_records_from_json_payload(parsed, context_meta)
+            if recs:
+                return recs
+    except Exception:
+        pass
+    # Look for embedded JSON array of objects inside text/JS wrapper
+    m = re.search(r"\[\s*\{[\s\S]{10,40000}?\}\s*\]", txt)
+    if m:
+        try:
+            arr = json.loads(m.group(0))
+            if isinstance(arr, list) and len(arr) >= 1:
+                return extract_records_from_json_payload(arr, context_meta)
+        except Exception:
+            pass
+    return []
+
+
+def extract_embedded_script_records(html_text: str, context_meta: Dict[str, str]) -> List[Dict[str, Any]]:
+    """Layer 3: Scan <script> blocks for embedded JSON arrays, __NEXT_DATA__, or lookup maps."""
+    if not html_text or len(html_text) < 60:
+        return []
+    BeautifulSoup = _bs4()
+    soup = BeautifulSoup(html_text, "html.parser")
+    collected: List[Dict[str, Any]] = []
+
+    for script_tag in soup.find_all("script"):
+        src = (script_tag.get("src") or "").lower()
+        if src:
+            continue
+        body = (script_tag.string or script_tag.get_text() or "").strip()
+        if not body or len(body) < 40:
+            continue
+        if len(body) > 400000:
+            body = body[:400000]
+
+        # 1. Direct JSON script tags (Next.js / Nuxt / JSON-LD)
+        if (script_tag.get("type") or "").lower() in ("application/json", "application/ld+json"):
+            recs = extract_records_from_text_payload(body, {**context_meta, "Source": "Script_JSON"})
+            if recs:
+                collected.extend(recs)
+                continue
+
+        # 2. Inline JS object/array literals like `var data = [{...}, {...}]` or nested hierarchy
+        for match in re.finditer(r"(\[\s*\{[^\[\]]{10,8000}\}(?:\s*,\s*\{[^\[\]]{10,8000}\}){1,}\s*\])", body):
+            try:
+                parsed_arr = json.loads(match.group(1))
+                recs = extract_records_from_json_payload(parsed_arr, {**context_meta, "Source": "Inline_JS"})
+                if recs:
+                    collected.extend(recs)
+                    break
+            except Exception:
+                continue
+
+        if len(collected) >= 250:
+            break
+
+        # 3. JSON.parse('...') patterns inside Google Apps Script / SPA hydration
+        for jp_match in re.finditer(r"JSON\.parse\(\s*(['\"])([\s\S]{30,80000}?)\1\s*\)", body):
+            try:
+                raw_escaped = jp_match.group(2)
+                decoded = bytes(raw_escaped, "utf-8").decode("unicode_escape")
+                recs = extract_records_from_text_payload(decoded, {**context_meta, "Source": "Hydrated_State"})
+                if recs:
+                    collected.extend(recs)
+                    break
+            except Exception:
+                continue
+
+    return collected[:300]
+
+
+def extract_universal_dom_rows(fr_obj: Any, page_html: str, context_meta: Dict[str, str]) -> Tuple[List[Dict[str, Any]], str]:
+    """Layer 5: Try Table -> ARIA Grid -> Repeated Cards -> Select Options."""
+    # 5A: Standard HTML <table> (filtering banners & form-wrapper tables)
+    table_rows = parse_tables_with_bs4(page_html, context_meta=context_meta)
+    clean_tables: List[Dict[str, Any]] = []
+    for row in table_rows:
+        joined = " ".join(str(v) for k, v in row.items() if k not in context_meta).strip()
+        if joined and not _is_apps_script_banner(joined):
+            clean_tables.append(row)
+    if clean_tables:
+        return clean_tables, "HTML Table"
+
+    # 5B: ARIA Grid / MUI DataGrid / AG-Grid
+    try:
+        grid_rows = fr_obj.evaluate(
+            """() => {
+                const grids = document.querySelectorAll('[role="grid"], [role="table"]');
+                const out = [];
+                grids.forEach((g) => {
+                    const headers = Array.from(g.querySelectorAll('[role="columnheader"]')).map(h => h.innerText.trim());
+                    const rEls = g.querySelectorAll('[role="row"]');
+                    rEls.forEach((r, idx) => {
+                        const cells = Array.from(r.querySelectorAll('[role="gridcell"], [role="cell"]')).map(c => c.innerText.trim());
+                        if (!cells.length || !cells.some(Boolean)) return;
+                        const rec = {};
+                        cells.forEach((val, ci) => {
+                            const key = headers[ci] || ('Column_' + (ci + 1));
+                            rec[key] = val;
+                        });
+                        out.push(rec);
+                    });
+                });
+                return out.slice(0, 200);
+            }"""
+        )
+        if isinstance(grid_rows, list) and grid_rows:
+            return [{**context_meta, **r} for r in grid_rows if isinstance(r, dict)], "ARIA Grid"
+    except Exception:
+        pass
+
+    # 5C: Repeated Cards / List Items (3+ structured siblings)
+    try:
+        card_rows = fr_obj.evaluate(
+            """() => {
+                const candidates = [];
+                document.querySelectorAll('div, ul, section, main').forEach((parent) => {
+                    const kids = Array.from(parent.children).filter(el => {
+                        const tag = el.tagName;
+                        if (['SCRIPT','STYLE','HEADER','NAV','FOOTER'].includes(tag)) return false;
+                        const txt = (el.innerText || '').trim();
+                        return txt.length >= 12 && txt.length <= 600 && txt.split('\\n').filter(Boolean).length >= 2;
+                    });
+                    if (kids.length >= 3) {
+                        const firstClass = kids[0].className || kids[0].tagName;
+                        const sameKind = kids.filter(k => (k.className || k.tagName) === firstClass);
+                        if (sameKind.length >= 3 && sameKind.length > candidates.length) {
+                            candidates.length = 0;
+                            sameKind.slice(0, 120).forEach(k => candidates.push(k));
+                        }
+                    }
+                });
+                return candidates.map((card) => {
+                    const lines = (card.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+                    const rec = {};
+                    lines.slice(0, 8).forEach((ln, idx) => {
+                        if (ln.includes(':') && ln.indexOf(':') < 30) {
+                            const parts = ln.split(':');
+                            const k = parts[0].trim();
+                            const v = parts.slice(1).join(':').trim();
+                            if (k && v) { rec[k] = v; return; }
+                        }
+                        rec['Field_' + (idx + 1)] = ln;
+                    });
+                    return rec;
+                });
+            }"""
+        )
+        if isinstance(card_rows, list) and len(card_rows) >= 3:
+            return [{**context_meta, **r} for r in card_rows if isinstance(r, dict)], "Repeated Cards"
+    except Exception:
+        pass
+
+    return [], "None"
+
+
+def verify_rows_against_command(
+    client: Any,
+    user_command: str,
+    rows: List[Dict[str, Any]],
+    context_hint: str = "",
+) -> Tuple[bool, str]:
+    """Layer 6: Quality Gate — verify captured rows actually answer user_command (not boilerplate/banner)."""
+    if not rows:
+        return False, "No rows captured."
+
+    sample_clean: List[Dict[str, Any]] = []
+    for r in rows[:5]:
+        joined = " ".join(str(v) for v in r.values()).strip()
+        if _is_apps_script_banner(joined):
+            continue
+        sample_clean.append({k: str(v)[:100] for k, v in list(r.items())[:8]})
+    if not sample_clean:
+        return False, "Only boilerplate/banner text found."
+
+    _, types = _genai_mod()
+    prompt = f"""
+You are a strict Data Extraction Quality Auditor.
+User Command: "{user_command}"
+Page Context: {context_hint}
+Total Extracted Rows: {len(rows)}
+Sample Rows: {json.dumps(sample_clean, ensure_ascii=False)}
+
+Check: Are these rows real, relevant target data matching the user's command (OR are they just a welcome/guidelines notice, cookie banner, navbar links, or fake/unrelated text)?
+Note: If total rows >= 5 or rows contain names/codes/numbers/selected dropdown records matching the page, return is_real_data: true.
+If total rows <= 4 and they look like instructions/guidelines/rules on a welcome step before entering dropdowns/filters, return is_real_data: false.
+
+Return JSON only:
+{{"is_real_data": true, "reason": "short 1-line reason"}}
+"""
+    try:
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.0,
+            ),
+        )
+        verdict = extract_json_block(resp.text or '{"is_real_data": true}')
+        return bool(verdict.get("is_real_data", True)), str(verdict.get("reason", "Verified"))
+    except Exception:
+        return True, "Heuristic pass"
+
+
+def ai_vision_extract_or_navigate(
+    client: Any,
+    page: Page,
+    user_command: str,
+    context_meta: Dict[str, str],
+) -> Dict[str, Any]:
+    """Layer 8: Multimodal Screenshot Fallback when DOM layers yield no verified data."""
+    _, types = _genai_mod()
+    try:
+        png_bytes = page.screenshot(full_page=False)
+        img_part = types.Part.from_bytes(data=png_bytes, mime_type="image/png")
+        prompt = f"""
+You are inspecting a live browser screenshot because DOM extraction did not find verified data yet.
+User Command: "{user_command}"
+
+Look at the screenshot carefully:
+- If the target data is visible on screen (tables, cards, school names, fields, list items), extract them into "rows".
+- If the screen is an intro/menu/tab/form and you see a clear button or tab that opens the real data, set "action": "click" and put the exact visible button/link text in "click_text".
+
+Return JSON only:
+{{
+  "action": "extract" | "click",
+  "click_text": "",
+  "rows": [ {{...}} ]
+}}
+"""
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=[prompt, img_part],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.1,
+            ),
+        )
+        parsed = normalize_digits_deep(extract_json_block(resp.text or "{}"))
+        if isinstance(parsed, dict):
+            raw_rows = parsed.get("rows", [])
+            if isinstance(raw_rows, list) and raw_rows:
+                parsed["rows"] = [{**context_meta, **r} for r in raw_rows if isinstance(r, dict)]
+            return parsed
+    except Exception:
+        pass
+    return {"action": "extract", "click_text": "", "rows": []}
 
 
 def collect_pdf_links(html: str, base_url: str) -> List[str]:
@@ -1385,22 +1699,36 @@ def run_data_extractor(
             if enable_json_sniffer:
                 def on_json_response(resp: Any) -> None:
                     try:
+                        if resp.status != 200:
+                            return
                         ct = (resp.headers.get("content-type") or "").lower()
-                        if "application/json" in ct and resp.status == 200:
-                            sniffed_json_queue.append(resp.json())
+                        rtype = ""
+                        try:
+                            rtype = (resp.request.resource_type or "").lower()
+                        except Exception:
+                            pass
+                        if "application/json" in ct or (
+                            rtype in ("xhr", "fetch")
+                            and any(t in ct for t in ("json", "text/plain", "javascript"))
+                        ):
+                            raw_body = resp.text()
+                            if raw_body and len(raw_body) > 20:
+                                sniffed_json_queue.append(raw_body)
                     except Exception:
                         pass
 
                 page.on("response", on_json_response)
-                console.push_code("page.on('response', sniff_json_payloads)", "blue")
+                console.push_code("page.on('response', sniff_xhr_json_and_rpc)", "blue")
 
-            progress_cb(0.1, "Loading portal...")
+            progress_cb(0.1, "L1: Scanning frames & portal...")
             console.push_code(f"page.goto('{target_url}', wait_until='domcontentloaded')", "green")
-            console.push_feed("CONNECT", target_url, "blue")
+            console.push_feed("L1:CONNECT", target_url, "blue")
             page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
             wait_for_app_frames(page, max_wait_sec=8.0)
 
             active_frame = get_active_content_frame(page)
+            frame_count = len(page.frames)
+            console.push_feed("L1:FRAMES", f"{frame_count} frame(s) scanned | Locked active frame", "green")
 
             if wait_for_login_sec > 0 and not page.is_closed():
                 has_password = active_frame.locator("input[type='password']").count() > 0
@@ -1420,11 +1748,17 @@ def run_data_extractor(
 
             wait_for_app_frames(page, max_wait_sec=4.0)
             active_frame = get_active_content_frame(page)
+            console.set_step("launch", "done", f"L1 Complete ({frame_count} frames)")
 
-            # Auto-advance welcome / instruction screens (e.g. "मार्गदर्शक तत्त्वे" -> click "पुढे")
-            for _step_try in range(2):
+            # Layer 2-4: Check Network, Script State & Wizard Gate
+            console.set_step("plan", "running", "L2-L4: Network, Script & Wizard Scan")
+
+            # Layer 4: Auto-advance welcome / instruction screens (e.g. "मार्गदर्शक तत्त्वे" -> click "पुढे")
+            clicked_wizard_btns: set = set()
+            for _step_try in range(3):
                 try:
                     if active_frame.locator("select").count() > 0:
+                        console.push_feed("L4:WIZARD", "Interactive dropdowns detected", "green")
                         break
                     advanced = False
                     for intro_btn_sel in [
@@ -1435,11 +1769,16 @@ def run_data_extractor(
                         "button:has-text('Start')",
                         "button:has-text('Proceed')",
                         "button:has-text('Next')",
+                        "button:has-text('View Report')",
+                        "button:has-text('Accept')",
                     ]:
+                        if intro_btn_sel in clicked_wizard_btns:
+                            continue
                         intro_btn = active_frame.locator(intro_btn_sel).first  # type: ignore
                         if intro_btn.count() > 0 and intro_btn.is_visible() and intro_btn.is_enabled():
-                            console.push_code(f"frame.locator(\"{intro_btn_sel}\").click()  # skip intro", "blue")
-                            console.push_feed("WIZARD", "Skipping welcome screen -> next step", "blue")
+                            clicked_wizard_btns.add(intro_btn_sel)
+                            console.push_code(f"frame.locator(\"{intro_btn_sel}\").click()  # Layer 4 Wizard", "blue")
+                            console.push_feed("L4:WIZARD", f"Advancing gate ({intro_btn_sel})", "blue")
                             intro_btn.click(timeout=4000)
                             page.wait_for_timeout(900)
                             wait_for_app_frames(page, max_wait_sec=4.0)
@@ -1451,25 +1790,48 @@ def run_data_extractor(
                 except Exception:
                     break
 
-            console.set_step("launch", "done", "Portal Connected")
-            console.set_step("plan", "running", "Scanning DOM Selectors")
-
             html_content = get_combined_page_html(page)
             pdf_links = collect_pdf_links(html_content, target_url)
-            progress_cb(0.25, "Planning selectors...")
-            console.push_code("strategy = plan_extraction_strategy(gemini_2_5_flash, html)", "blue")
+
+            # Layer 2: Drain initial network XHR/RPC sniffed records
+            def drain_sniffed_records(meta: Dict[str, str]) -> List[Dict[str, Any]]:
+                out_net: List[Dict[str, Any]] = []
+                while sniffed_json_queue:
+                    raw_item = sniffed_json_queue.pop(0)
+                    if isinstance(raw_item, str):
+                        recs = extract_records_from_text_payload(raw_item, {**meta, "Source": "L2_Network"})
+                    else:
+                        recs = extract_records_from_json_payload(raw_item, {**meta, "Source": "L2_Network"})
+                    if recs:
+                        out_net.extend(recs)
+                return out_net
+
+            l2_records = drain_sniffed_records({})
+            if l2_records:
+                console.push_feed("L2:NETWORK", f"Captured +{len(l2_records)} XHR/RPC rows", "green")
+            else:
+                console.push_feed("L2:NETWORK", "Checked (no initial bulk JSON)", "blue")
+
+            # Layer 3: Scan inline <script> state & hydration payloads
+            l3_records = extract_embedded_script_records(html_content, {})
+            if l3_records:
+                console.push_feed("L3:SCRIPT", f"Decoded +{len(l3_records)} rows from <script>", "green")
+            else:
+                console.push_feed("L3:SCRIPT", "Checked (no embedded JSON array)", "blue")
+
+            progress_cb(0.25, "L4: Planning extraction checklist...")
+            console.push_code("strategy = plan_extraction_strategy(gemini_2_5_flash, active_frame_html)", "blue")
             strategy = normalize_digits_deep(plan_extraction_strategy(client, html_content, user_command))
             strategy_note = to_english_digits(strategy.get("strategy_summary", ""))
-            console.push_feed("PLAN", strategy_note or "Selectors ready", "green")
-            console.set_step("plan", "done", "Selectors Planned")
+            console.push_feed("PLAN", strategy_note or "Multi-layer checklist ready", "green")
+            console.set_step("plan", "done", "L2-L4 Checklist Ready")
 
-            console.set_step("extract", "running", "Capturing Live Rows")
+            console.set_step("extract", "running", "L5-L7: Multi-Layer Extraction")
 
             def _resolve_target_frame() -> Any:
                 return get_active_content_frame(page) if page and not page.is_closed() else active_frame
 
             raw_selectors: List[str] = [s for s in strategy.get("dropdown_selectors", []) if s]
-            # Verify AI selectors exist in active_frame, otherwise auto-detect all <select> elements
             selectors: List[str] = []
             cur_frame = _resolve_target_frame()
             for s in raw_selectors:
@@ -1517,28 +1879,34 @@ def run_data_extractor(
             def collect_current_pages(meta: Dict[str, str]) -> List[Dict[str, Any]]:
                 out_rows: List[Dict[str, Any]] = []
                 for p_idx in range(1, max_pages + 1):
-                    human_delay(0.5, 1.0)
+                    human_delay(0.4, 0.8)
                     fr_now = _resolve_target_frame()
-                    while sniffed_json_queue:
-                        j_payload = sniffed_json_queue.pop(0)
-                        j_rows = extract_records_from_json_payload(
-                            j_payload, {**meta, "Source": "JSON_API"}
-                        )
-                        if j_rows:
-                            out_rows.extend(j_rows)
-                            console.push_code(f"captured_json_rows += {len(j_rows)}  # page={p_idx}", "green")
-                            console.push_feed("JSON", f"Page {p_idx}: +{len(j_rows)} rows", "green")
+
+                    # Trigger lazy-loaded content via bottom scroll
+                    try:
+                        fr_now.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                        page.wait_for_timeout(350)
+                    except Exception:
+                        pass
+
+                    net_batch = drain_sniffed_records({**meta, "Page": str(p_idx)})
+                    if net_batch:
+                        out_rows.extend(net_batch)
+                        console.push_code(f"l2_network_rows += {len(net_batch)}  # page={p_idx}", "green")
+                        console.push_feed("L2:JSON", f"Page {p_idx}: +{len(net_batch)} rows", "green")
 
                     page_html = get_combined_page_html(page)
                     pdf_links.extend(collect_pdf_links(page_html, target_url))
-                    table_rows = parse_tables_with_bs4(
-                        page_html, context_meta={**meta, "Page": str(p_idx)}
+
+                    # Layer 5: Universal DOM Extractor (Table / ARIA Grid / Cards)
+                    dom_rows, dom_kind = extract_universal_dom_rows(
+                        fr_now, page_html, context_meta={**meta, "Page": str(p_idx)}
                     )
-                    if table_rows:
-                        out_rows.extend(table_rows)
-                        console.push_code(f"parse_tables(page={p_idx}) -> {len(table_rows)} rows", "green")
-                        sample_vals = " | ".join(list(str(v) for v in table_rows[0].values())[:3])
-                        console.push_feed("ROW", f"Page {p_idx} (+{len(table_rows)}): {sample_vals[:90]}", "green")
+                    if dom_rows:
+                        out_rows.extend(dom_rows)
+                        console.push_code(f"extract_{dom_kind.lower().replace(' ', '_')}(page={p_idx}) -> {len(dom_rows)} rows", "green")
+                        sample_vals = " | ".join(list(str(v) for v in dom_rows[0].values())[:3])
+                        console.push_feed(f"L5:{dom_kind.upper()}", f"Page {p_idx} (+{len(dom_rows)}): {sample_vals[:85]}", "green")
                     elif not out_rows:
                         txt = get_combined_page_text(page)
                         form_vals_txt = extract_form_inputs_text(fr_now)
@@ -1549,7 +1917,7 @@ def run_data_extractor(
                             )
                             if ai_rows:
                                 out_rows.extend(ai_rows)
-                                console.push_feed("AI", f"Extracted {len(ai_rows)} rows", "blue")
+                                console.push_feed("L5:AI_DOM", f"Extracted {len(ai_rows)} structured rows", "blue")
                             elif meta:
                                 out_rows.append({**meta, "Page": str(p_idx), "Captured_Text": to_english_digits(combined_txt[:300])})
 
@@ -1558,6 +1926,7 @@ def run_data_extractor(
                         next_sel,
                         "a:has-text('Next')",
                         "button:has-text('Next')",
+                        "button:has-text('Load More')",
                         "button:has-text('पुढे')",
                         "a:has-text('पुढे')",
                         "li.next:not(.disabled) a",
@@ -1580,7 +1949,6 @@ def run_data_extractor(
                 opts: List[Tuple[str, str]] = []
                 try:
                     fr_now = _resolve_target_frame()
-                    # Wait briefly if dependent dropdown is still loading options
                     for _ in range(8):
                         opt_loc = fr_now.locator(f"{sel} option")
                         if opt_loc.count() > 1:
@@ -1639,10 +2007,12 @@ def run_data_extractor(
                         console.push_feed("SAVE", f"Checkpoint ({len(records)} rows): {path_key}", "blue")
 
                     if clicked_next_step and selectors:
-                        try:
-                            fr_after = _resolve_target_frame()
-                            still_there = fr_after.locator(selectors[-1]).count() > 0
-                            if not still_there:
+                        for _back_try in range(3):
+                            try:
+                                fr_after = _resolve_target_frame()
+                                if fr_after.locator(selectors[0]).count() > 0:
+                                    break
+                                back_clicked = False
                                 for back_sel in [
                                     "button:has-text('मागे')",
                                     "button:has-text('Back')",
@@ -1651,10 +2021,13 @@ def run_data_extractor(
                                     back_btn = fr_after.locator(back_sel).first  # type: ignore
                                     if back_btn.count() > 0 and back_btn.is_visible() and back_btn.is_enabled():
                                         back_btn.click(timeout=3000)
-                                        page.wait_for_timeout(800)
+                                        page.wait_for_timeout(700)
+                                        back_clicked = True
                                         break
-                        except Exception:
-                            pass
+                                if not back_clicked:
+                                    break
+                            except Exception:
+                                break
                     return
 
                 sel = selectors[level]
@@ -1668,7 +2041,7 @@ def run_data_extractor(
                         pct = 0.25 + 0.65 * ((idx + 1) / max(len(opts), 1))
                         progress_cb(min(pct, 0.92), f"Step {idx + 1}/{len(opts)}: {lbl}")
                     console.push_code(f"frame.select_option('{sel}', value='{val}')  # {lbl}", "blue")
-                    console.push_feed(f"L{level + 1}", f"{lbl} ({idx + 1}/{len(opts)})", "blue")
+                    console.push_feed(f"L7:D{level + 1}", f"{lbl} ({idx + 1}/{len(opts)})", "blue")
                     try:
                         fr_now = _resolve_target_frame()
                         fr_now.locator(sel).first.select_option(value=val, timeout=5000)
@@ -1681,15 +2054,71 @@ def run_data_extractor(
                     except Exception as exc:
                         console.push_feed("WARN", f"{lbl}: {exc}", "red")
 
-            if selectors:
-                walk(0, {}, [])
-            if not records:
-                progress_cb(0.75, "Reading page...")
-                records.extend(collect_current_pages({}))
-                save_checkpoint(target_url, completed_paths, records)
+            # Layer 6 + Self-Healing Checklist Priority:
+            # 1) Check if L2 (Network) or L3 (Script) already captured verified bulk data
+            pre_candidates = l2_records or l3_records
+            used_bulk_layer = False
+            if pre_candidates and len(pre_candidates) >= 5 and not selectors:
+                ok_pre, why_pre = verify_rows_against_command(client, user_command, pre_candidates, f"selects={len(selectors)}")
+                if ok_pre:
+                    records.extend(pre_candidates)
+                    used_bulk_layer = True
+                    console.push_feed("L6:VERIFY", f"Approved bulk layer ({len(records)} rows): {why_pre}", "green")
 
-            console.set_step("extract", "done", f"{len(records)} Raw Rows")
-            console.set_step("hygiene", "running", "Validating Data")
+            if not used_bulk_layer:
+                if selectors:
+                    console.push_feed("L7:CASCADE", f"Traversing {len(selectors)} dropdown level(s)", "blue")
+                    walk(0, {}, [])
+                if not records:
+                    progress_cb(0.75, "L5: Scanning DOM, Grids & Cards...")
+                    records.extend(collect_current_pages({}))
+
+            # Layer 6 Quality Gate on extracted records — reject boilerplate & trigger fallback layers!
+            sel_cnt_now = 0
+            try:
+                sel_cnt_now = _resolve_target_frame().locator("select").count()
+            except Exception:
+                pass
+            is_ok, ver_reason = verify_rows_against_command(
+                client, user_command, records, f"selects={sel_cnt_now}, url={target_url}"
+            )
+            if is_ok:
+                console.push_feed("L6:VERIFY", f"PASS -> {ver_reason}", "green")
+            else:
+                console.push_feed("L6:VERIFY", f"Rejected ({ver_reason}) -> Escalating fallbacks", "red")
+                records = []
+                # Try L2/L3 bulk records if available
+                if pre_candidates:
+                    ok_b, why_b = verify_rows_against_command(client, user_command, pre_candidates, "bulk_fallback")
+                    if ok_b:
+                        records.extend(pre_candidates)
+                        console.push_feed("L3:CRACKED", f"Recovered {len(records)} rows: {why_b}", "green")
+
+                # Layer 8: Gemini Vision Screenshot Fallback
+                if not records and page is not None and not page.is_closed():
+                    console.push_feed("L8:VISION", "Inspecting live screenshot via Gemini Vision", "blue")
+                    vis = ai_vision_extract_or_navigate(client, page, user_command, {})
+                    if vis.get("action") == "click" and vis.get("click_text"):
+                        btn_txt = str(vis["click_text"]).strip()
+                        try:
+                            fr_v = _resolve_target_frame()
+                            target_btn = fr_v.get_by_text(btn_txt, exact=False).first
+                            if target_btn.count() > 0:
+                                console.push_feed("L8:CLICK", f"Clicking '{btn_txt}' from Vision", "blue")
+                                target_btn.click(timeout=4000)
+                                page.wait_for_timeout(1000)
+                                records.extend(collect_current_pages({}))
+                        except Exception:
+                            pass
+                    elif isinstance(vis.get("rows"), list) and vis["rows"]:
+                        records.extend(vis["rows"])
+                        console.push_feed("L8:CRACKED", f"Extracted {len(vis['rows'])} rows via Vision", "green")
+
+                if records:
+                    save_checkpoint(target_url, completed_paths, records)
+
+            console.set_step("extract", "done", f"{len(records)} Verified Rows")
+            console.set_step("hygiene", "running", "L10: Validating & Normalizing Data")
             console.push_code("clean_df, hygiene = run_data_hygiene(pd.DataFrame(records))", "green")
             progress_cb(1.0, "Completed")
 
@@ -2458,10 +2887,10 @@ def main() -> None:
                 live_console = LiveHackerConsole(
                     "DATA EXTRACTOR TERMINAL",
                     [
-                        ("launch", "Connect Portal"),
-                        ("plan", "Scan Selectors"),
-                        ("extract", "Capture Rows"),
-                        ("hygiene", "Validate & Build Excel"),
+                        ("launch", "L1: Frames & Stealth"),
+                        ("plan", "L2-L4: Network, Script & Wizard"),
+                        ("extract", "L5-L7: DOM, Dropdowns & Scroll"),
+                        ("hygiene", "L8-L10: Verify & Build Excel"),
                     ],
                 )
 
