@@ -7,6 +7,7 @@ interface PythonStudioViewProps {
   bundle: PythonBundleResponse | null;
   onDownloadPython: () => void;
   onDownloadRequirements: () => void;
+  onDownloadLauncher: () => void;
 }
 
 const SETUP_STEPS = [
@@ -39,6 +40,7 @@ export function PythonStudioView({
   bundle,
   onDownloadPython,
   onDownloadRequirements,
+  onDownloadLauncher,
 }: PythonStudioViewProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -60,6 +62,14 @@ export function PythonStudioView({
             Local Setup (Python <span className="font-mono text-sky-400">3.10+</span>)
           </h2>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onDownloadLauncher}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-300 bg-emerald-950/60 border border-emerald-700/60 hover:bg-emerald-900/60 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>1-Click Launcher (.bat)</span>
+            </button>
             <button
               type="button"
               onClick={onDownloadRequirements}

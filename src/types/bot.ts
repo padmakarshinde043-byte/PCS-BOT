@@ -209,4 +209,5 @@ export interface DesignAdvisorResponse {
 export interface PythonBundleResponse {
   pythonCode: string;
   requirementsTxt: string;
+  launcherBat?: string;
 }

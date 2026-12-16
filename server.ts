@@ -208,9 +208,11 @@ async function startServer(): Promise<void> {
     try {
       const pyPath = path.resolve(process.cwd(), 'pcs_super_bot.py');
       const reqPath = path.resolve(process.cwd(), 'requirements.txt');
+      const batPath = path.resolve(process.cwd(), 'PCS_SUPER_BOT.bat');
       const pythonCode = fs.existsSync(pyPath) ? fs.readFileSync(pyPath, 'utf-8') : '';
       const requirementsTxt = fs.existsSync(reqPath) ? fs.readFileSync(reqPath, 'utf-8') : '';
-      res.json({ pythonCode, requirementsTxt });
+      const launcherBat = fs.existsSync(batPath) ? fs.readFileSync(batPath, 'utf-8') : '';
+      res.json({ pythonCode, requirementsTxt, launcherBat });
     } catch (error) {
       res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to read Python bundle.' });
     }

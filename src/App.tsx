@@ -8,10 +8,12 @@ import { PythonStudioView } from './components/PythonStudioView';
 import type { BotMode, PythonBundleResponse, WorkspaceView } from './types/bot';
 import bundledPythonCode from '../pcs_super_bot.py?raw';
 import bundledRequirementsTxt from '../requirements.txt?raw';
+import bundledLauncherBat from '../PCS_SUPER_BOT.bat?raw';
 
 const FALLBACK_PYTHON_BUNDLE: PythonBundleResponse = {
   pythonCode: bundledPythonCode,
   requirementsTxt: bundledRequirementsTxt,
+  launcherBat: bundledLauncherBat,
 };
 
 export default function App() {
@@ -56,7 +58,7 @@ export default function App() {
     URL.revokeObjectURL(url);
   }
 
-  async function ensureBundleAndDownload(kind: 'python' | 'requirements') {
+  async function ensureBundleAndDownload(kind: 'python' | 'requirements' | 'launcher') {
     setDownloadingPython(true);
     try {
       let bundle = pythonBundle || FALLBACK_PYTHON_BUNDLE;
@@ -75,6 +77,9 @@ export default function App() {
         triggerDownload(bundle.pythonCode, 'pcs_super_bot.py', 'text/x-python;charset=utf-8');
       } else if (kind === 'requirements' && bundle.requirementsTxt) {
         triggerDownload(bundle.requirementsTxt, 'requirements.txt', 'text/plain;charset=utf-8');
+      } else if (kind === 'launcher') {
+        const batText = (bundle.launcherBat || bundledLauncherBat).replace(/\r?\n/g, '\r\n');
+        triggerDownload(batText, 'PCS_SUPER_BOT.bat', 'application/x-bat;charset=utf-8');
       }
     } finally {
       setDownloadingPython(false);
@@ -164,6 +169,7 @@ export default function App() {
             bundle={pythonBundle}
             onDownloadPython={() => ensureBundleAndDownload('python')}
             onDownloadRequirements={() => ensureBundleAndDownload('requirements')}
+            onDownloadLauncher={() => ensureBundleAndDownload('launcher')}
           />
         )}
       </main>
