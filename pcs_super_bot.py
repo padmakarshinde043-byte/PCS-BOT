@@ -5,6 +5,8 @@ Stack: Python, Streamlit, Playwright (Stealth), Pandas, BeautifulSoup, OpenPyXL,
 Models: gemini-2.5-flash (Data/Voice/Planning) & gemini-2.5-pro (Tech & Design X-Ray)
 """
 
+from __future__ import annotations
+
 import asyncio
 import hashlib
 import html as html_lib
@@ -13,32 +15,77 @@ import json
 import os
 import random
 import re
+import shutil
+import socket
+import subprocess
 import sys
 import time
 import urllib.request
 import zipfile
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
-from bs4 import BeautifulSoup
-from dotenv import load_dotenv
-from google import genai
-from google.genai import types
-from playwright.sync_api import BrowserContext, Page, sync_playwright
+
+if TYPE_CHECKING:
+    import pandas as pd
+    from google import genai
+    from google.genai import types
+    from playwright.sync_api import BrowserContext, Page
 
 if sys.platform.startswith("win"):
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
-load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"), override=False)
-load_dotenv()
-
+REPO_RAW_BASE = "https://raw.githubusercontent.com/padmakarshinde043-byte/PCS-BOT/main"
 SESSION_DIR = os.path.abspath("./pcs_browser_session")
 CHECKPOINT_FILE = os.path.abspath("./pcs_checkpoints.json")
 PROFILES_FILE = os.path.abspath("./pcs_profiles.json")
+CDP_DEBUG_PORT = 9222
+
+
+def _load_local_env_file(env_path: str) -> None:
+    if not os.path.isfile(env_path):
+        return
+    try:
+        with open(env_path, "r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k and k not in os.environ:
+                    os.environ[k] = v
+    except Exception:
+        pass
+
+
+_load_local_env_file(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+_load_local_env_file(os.path.abspath(".env"))
+
+
+def _pd() -> Any:
+    import pandas as _pandas
+    return _pandas
+
+
+def _bs4() -> Any:
+    from bs4 import BeautifulSoup as _BeautifulSoup
+    return _BeautifulSoup
+
+
+def _genai_mod() -> Tuple[Any, Any]:
+    from google import genai as _genai
+    from google.genai import types as _types
+    return _genai, _types
+
+
+def _sync_playwright() -> Any:
+    from playwright.sync_api import sync_playwright as _sp
+    return _sp
 
 FAST_CHROMIUM_ARGS = [
     "--disable-blink-features=AutomationControlled",
@@ -69,19 +116,159 @@ def detect_local_chromium_path() -> str:
     local_app = os.environ.get("LOCALAPPDATA", "")
     prog_files = os.environ.get("PROGRAMFILES", "")
     prog_x86 = os.environ.get("PROGRAMFILES(X86)", "")
+    user_prof = os.environ.get("USERPROFILE", "")
     candidates = [
         os.path.join(local_app, "Chromium", "Application", "chrome.exe"),
         os.path.join(prog_files, "Chromium", "Application", "chrome.exe"),
         os.path.join(prog_x86, "Chromium", "Application", "chrome.exe"),
+        r"C:\Chromium\chrome.exe",
+        os.path.join(user_prof, "Desktop", "chrome-win", "chrome.exe"),
         os.path.join(local_app, "Thorium", "Application", "thorium.exe"),
         os.path.join(prog_files, "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(prog_x86, "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(local_app, "Google", "Chrome", "Application", "chrome.exe"),
         "/usr/bin/chromium",
         "/usr/bin/chromium-browser",
     ]
     for path_item in candidates:
         if path_item and os.path.isfile(path_item):
             return path_item
+    # Fallback: Playwright's bundled Chromium binary
+    pw_root = os.path.join(local_app, "ms-playwright")
+    if os.path.isdir(pw_root):
+        try:
+            for d in sorted(os.listdir(pw_root), reverse=True):
+                if d.startswith("chromium-"):
+                    for sub in ("chrome-win64", "chrome-win"):
+                        exe = os.path.join(pw_root, d, sub, "chrome.exe")
+                        if os.path.isfile(exe):
+                            return exe
+        except Exception:
+            pass
     return ""
+
+
+def prune_browser_cache(session_dir: str) -> None:
+    """Keep cookies and login session, remove heavy cache folders for fast boot."""
+    default_dir = os.path.join(session_dir, "Default")
+    for folder in ("Cache", "Code Cache", "GPUCache", "DawnCache", "GrShaderCache", "ShaderCache"):
+        target = os.path.join(default_dir, folder)
+        if os.path.isdir(target):
+            shutil.rmtree(target, ignore_errors=True)
+    for top_folder in ("GrShaderCache", "ShaderCache", "GraphiteDawnCache"):
+        target = os.path.join(session_dir, top_folder)
+        if os.path.isdir(target):
+            shutil.rmtree(target, ignore_errors=True)
+
+
+def _is_cdp_port_open(port: int = CDP_DEBUG_PORT) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+            return True
+    except Exception:
+        return False
+
+
+def ensure_warm_cdp_browser(port: int = CDP_DEBUG_PORT) -> bool:
+    """Ensure a warm persistent Chromium window with remote debugging is running."""
+    if _is_cdp_port_open(port):
+        return True
+    exe = detect_local_chromium_path()
+    if not exe or not os.path.isfile(exe):
+        return False
+    os.makedirs(SESSION_DIR, exist_ok=True)
+    prune_browser_cache(SESSION_DIR)
+    cmd = [
+        exe,
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={SESSION_DIR}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-background-networking",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--start-maximized",
+        "about:blank",
+    ]
+    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    try:
+        subprocess.Popen(cmd, creationflags=flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        return False
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if _is_cdp_port_open(port):
+            return True
+        time.sleep(0.15)
+    return False
+
+
+def check_and_update_bot() -> Tuple[bool, str]:
+    """Check GitHub for latest pcs_super_bot.py and PCS_SUPER_BOT.bat updates."""
+    bot_dir = os.path.dirname(os.path.abspath(__file__))
+    py_path = os.path.abspath(__file__)
+    bat_path = os.path.join(bot_dir, "PCS_SUPER_BOT.bat")
+    desktop_bat = os.path.join(os.path.expanduser("~"), "Desktop", "PCS_SUPER_BOT.bat")
+    ts = int(time.time())
+
+    updated_parts: List[str] = []
+
+    req_py = urllib.request.Request(
+        f"{REPO_RAW_BASE}/pcs_super_bot.py?t={ts}",
+        headers={"User-Agent": "PCS-SUPER-BOT-Updater", "Cache-Control": "no-cache"},
+    )
+    with urllib.request.urlopen(req_py, timeout=15) as resp:
+        new_py = resp.read()
+    if len(new_py) < 2000 or b"def main()" not in new_py:
+        raise RuntimeError("Invalid update file received from GitHub.")
+
+    old_py_hash = ""
+    if os.path.isfile(py_path):
+        with open(py_path, "rb") as fh:
+            old_py_hash = hashlib.sha256(fh.read()).hexdigest()
+    new_py_hash = hashlib.sha256(new_py).hexdigest()
+
+    if old_py_hash != new_py_hash:
+        tmp_py = py_path + ".tmp"
+        with open(tmp_py, "wb") as fh:
+            fh.write(new_py)
+        os.replace(tmp_py, py_path)
+        updated_parts.append("pcs_super_bot.py")
+
+    try:
+        req_bat = urllib.request.Request(
+            f"{REPO_RAW_BASE}/PCS_SUPER_BOT.bat?t={ts}",
+            headers={"User-Agent": "PCS-SUPER-BOT-Updater", "Cache-Control": "no-cache"},
+        )
+        with urllib.request.urlopen(req_bat, timeout=10) as resp:
+            new_bat = resp.read().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        if b"PCS SUPER BOT" in new_bat:
+            old_bat = b""
+            if os.path.isfile(bat_path):
+                with open(bat_path, "rb") as fh:
+                    old_bat = fh.read()
+            if old_bat != new_bat:
+                tmp_bat = bat_path + ".tmp"
+                with open(tmp_bat, "wb") as fh:
+                    fh.write(new_bat)
+                os.replace(tmp_bat, bat_path)
+                updated_parts.append("Launcher (.bat)")
+                if os.path.isfile(desktop_bat):
+                    tmp_desk = desktop_bat + ".tmp"
+                    with open(tmp_desk, "wb") as fh:
+                        fh.write(new_bat)
+                    os.replace(tmp_desk, desktop_bat)
+                cache_bat = os.path.join(bot_dir, ".fast_cache.bat")
+                if os.path.isfile(cache_bat):
+                    os.remove(cache_bat)
+    except Exception:
+        pass
+
+    if updated_parts:
+        return True, f"Updated: {', '.join(updated_parts)}"
+    return False, "Already up to date."
 
 
 def build_launch_kwargs(
@@ -129,7 +316,6 @@ def wait_until_browser_closed(context: BrowserContext, timeout_sec: int = 600) -
         if not open_pages:
             break
         try:
-            # Yield cleanly to Playwright's event dispatcher so close events fire immediately
             open_pages[0].wait_for_timeout(120)
         except Exception:
             break
@@ -140,6 +326,7 @@ def test_browser_launch(
     browser_mode: str = "Playwright Chromium (Fast)",
     custom_exe_path: str = "",
 ) -> Tuple[int, float]:
+    sync_playwright = _sync_playwright()
     t0 = time.time()
     launch_kw = build_launch_kwargs(browser_mode, custom_exe_path, headless=False, maximize=False)
     with sync_playwright() as p:
@@ -492,10 +679,11 @@ def human_delay(min_sec: float = 0.8, max_sec: float = 2.0) -> None:
     time.sleep(random.uniform(min_sec, max_sec))
 
 
-def get_gemini_client(api_key: str) -> genai.Client:
+def get_gemini_client(api_key: str) -> Any:
     clean_key = (api_key or "").strip()
     if not clean_key:
-        raise ValueError("Enter a valid GEMINI_API_KEY.")
+        raise ValueError("Set GEMINI_API_KEY in root .env file.")
+    genai, _ = _genai_mod()
     return genai.Client(api_key=clean_key)
 
 
@@ -518,6 +706,7 @@ def extract_json_block(text: str) -> Dict[str, Any]:
 
 def transcribe_voice_command(api_key: str, audio_bytes: bytes) -> str:
     client = get_gemini_client(api_key)
+    _, types = _genai_mod()
     audio_part = types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav")
     response = client.models.generate_content(
         model="gemini-2.5-flash",
@@ -675,6 +864,7 @@ def dataframe_to_multisheet_excel(
     df: pd.DataFrame,
     hygiene: Dict[str, int],
 ) -> bytes:
+    pd = _pd()
     output = io.BytesIO()
     used_names: set = set()
 
@@ -786,13 +976,48 @@ def open_login_browser_session(
     browser_mode: str = "Playwright Chromium (Fast)",
     custom_exe_path: str = "",
 ) -> Tuple[int, float]:
+    sync_playwright = _sync_playwright()
     target_url = normalize_url(url)
     if not target_url:
         raise ValueError("Enter a valid URL.")
     os.makedirs(SESSION_DIR, exist_ok=True)
+    prune_browser_cache(SESSION_DIR)
+
+    t0 = time.time()
+    used_cdp = ensure_warm_cdp_browser(CDP_DEBUG_PORT)
+    if used_cdp:
+        with sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{CDP_DEBUG_PORT}")
+            context = browser.contexts[0] if browser.contexts else browser.new_context(no_viewport=True)
+            reusable = next(
+                (pg for pg in context.pages if not pg.is_closed() and pg.url in ("about:blank", "")),
+                None,
+            )
+            page = reusable if reusable is not None else context.new_page()
+            apply_stealth(page)
+            open_ms = int((time.time() - t0) * 1000)
+            try:
+                page.bring_to_front()
+                page.goto(target_url, wait_until="commit", timeout=30000)
+            except Exception:
+                pass
+
+            t_wait = time.time()
+            while (time.time() - t_wait) < 600:
+                try:
+                    if page.is_closed() or not browser.is_connected():
+                        break
+                    page.wait_for_timeout(120)
+                except Exception:
+                    break
+            held_sec = round(time.time() - t_wait, 2)
+            try:
+                browser.close()
+            except Exception:
+                pass
+        return open_ms, held_sec
 
     launch_kw = build_launch_kwargs(browser_mode, custom_exe_path, headless=False, maximize=True)
-    t0 = time.time()
     with sync_playwright() as p:
         context = p.chromium.launch_persistent_context(
             user_data_dir=SESSION_DIR,
@@ -821,6 +1046,7 @@ def plan_extraction_strategy(
     html_snippet: str,
     user_command: str,
 ) -> Dict[str, Any]:
+    _, types = _genai_mod()
     prompt = f"""
 You are a Playwright automation engineer.
 Command: "{user_command}"
@@ -861,6 +1087,7 @@ def parse_tables_with_bs4(
     html: str,
     context_meta: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
+    BeautifulSoup = _bs4()
     soup = BeautifulSoup(html, "html.parser")
     rows_out: List[Dict[str, Any]] = []
     meta = context_meta or {}
@@ -918,6 +1145,7 @@ def extract_records_from_json_payload(payload: Any, context_meta: Dict[str, str]
 
 
 def collect_pdf_links(html: str, base_url: str) -> List[str]:
+    BeautifulSoup = _bs4()
     soup = BeautifulSoup(html, "html.parser")
     pdfs: List[str] = []
     for a in soup.find_all("a", href=True):
@@ -937,6 +1165,7 @@ def ai_fallback_extract_rows(
     user_command: str,
     context_meta: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
+    _, types = _genai_mod()
     prompt = f"""
 Extract structured rows from the text below based on the command.
 Command: "{user_command}"
@@ -991,6 +1220,7 @@ def run_data_extractor(
     error_screenshot: Optional[bytes] = None
     strategy_note = ""
 
+    sync_playwright = _sync_playwright()
     launch_kw = build_launch_kwargs(browser_mode, custom_exe_path, headless=False, maximize=True)
     with sync_playwright() as p:
         user_agent = (
@@ -1000,21 +1230,35 @@ def run_data_extractor(
         context: Optional[BrowserContext] = None
         browser = None
         page: Optional[Page] = None
+        attached_cdp = False
 
         try:
-            console.set_step("launch", "running", f"Launching {browser_mode}")
+            console.set_step("launch", "running", "Launching Fast Chromium")
             if use_persistent_session:
                 os.makedirs(SESSION_DIR, exist_ok=True)
-                console.push_code("context = p.chromium.launch_persistent_context(SESSION_DIR, headless=False)", "green")
-                console.push_feed("SESSION", f"Opening {browser_mode} session", "blue")
-                context = p.chromium.launch_persistent_context(
-                    user_data_dir=SESSION_DIR,
-                    user_agent=user_agent,
-                    no_viewport=True,
-                    ignore_https_errors=True,
-                    **launch_kw,
-                )
-                page = context.pages[0] if context.pages else context.new_page()
+                prune_browser_cache(SESSION_DIR)
+                if ensure_warm_cdp_browser(CDP_DEBUG_PORT):
+                    console.push_code("browser = p.chromium.connect_over_cdp('http://127.0.0.1:9222')", "green")
+                    console.push_feed("SESSION", "Attached to warm Chromium (<0.5s)", "green")
+                    browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{CDP_DEBUG_PORT}")
+                    context = browser.contexts[0] if browser.contexts else browser.new_context(no_viewport=True)
+                    reusable = next(
+                        (pg for pg in context.pages if not pg.is_closed() and pg.url in ("about:blank", "")),
+                        None,
+                    )
+                    page = reusable if reusable is not None else context.new_page()
+                    attached_cdp = True
+                else:
+                    console.push_code("context = p.chromium.launch_persistent_context(SESSION_DIR, headless=False)", "green")
+                    console.push_feed("SESSION", f"Opening {browser_mode} session", "blue")
+                    context = p.chromium.launch_persistent_context(
+                        user_data_dir=SESSION_DIR,
+                        user_agent=user_agent,
+                        no_viewport=True,
+                        ignore_https_errors=True,
+                        **launch_kw,
+                    )
+                    page = context.pages[0] if context.pages else context.new_page()
             else:
                 console.push_code("browser = p.chromium.launch(headless=False)", "green")
                 browser = p.chromium.launch(**launch_kw)
@@ -1222,11 +1466,30 @@ def run_data_extractor(
                     pass
             raise RuntimeError(f"{exc}") from exc
         finally:
-            if context is not None:
-                context.close()
-            if browser is not None:
-                browser.close()
+            if attached_cdp:
+                if page is not None and not page.is_closed():
+                    try:
+                        page.close()
+                    except Exception:
+                        pass
+                if browser is not None:
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
+            else:
+                if context is not None:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+                if browser is not None:
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
 
+    pd = _pd()
     normalized_records = normalize_digits_deep(records)
     raw_df = pd.DataFrame(normalized_records)
     clean_df, hygiene = run_data_hygiene(raw_df)
@@ -1251,6 +1514,7 @@ def collect_xray_artifacts(
     browser_mode: str = "Playwright Chromium (Fast)",
     custom_exe_path: str = "",
 ) -> Dict[str, Any]:
+    sync_playwright = _sync_playwright()
     target_url = normalize_url(url)
     if not target_url:
         raise ValueError("Enter a valid website URL.")
@@ -1479,6 +1743,7 @@ Return valid JSON only:
   }}
 }}
 """
+    _, types = _genai_mod()
     desktop_part = types.Part.from_bytes(data=artifacts["desktop_screenshot"], mime_type="image/png")
     mobile_part = types.Part.from_bytes(data=artifacts["mobile_screenshot"], mime_type="image/png")
 
@@ -1631,6 +1896,7 @@ Return ONLY valid JSON in concise English with ASCII digits (0-9):
   ]
 }}
 """
+    _, types = _genai_mod()
     resp = client.models.generate_content(
         model="gemini-2.5-flash",
         contents=prompt,
@@ -1684,6 +1950,7 @@ def audit_my_site_design(
     source_label = "Local HTML"
 
     if input_mode == "URL":
+        sync_playwright = _sync_playwright()
         target = normalize_url(site_url)
         if not target:
             raise ValueError("Enter a valid URL (including http://localhost:... if local).")
@@ -1701,6 +1968,7 @@ def audit_my_site_design(
     console.set_step("load", "done", f"{len(html_content)} bytes loaded")
 
     console.set_step("inspect", "running", "Scanning DOM sections & styles")
+    BeautifulSoup = _bs4()
     soup = BeautifulSoup(html_content or "", "html.parser")
     sections = []
     for tag, label in [("header", "Header"), ("nav", "Navigation"), ("main", "Main"), ("section", "Sections"), ("form", "Forms"), ("footer", "Footer")]:
@@ -1747,6 +2015,7 @@ Return valid JSON in concise English using ASCII digits (0-9):
   "preview_html": "Clean semantic body HTML showcasing the upgraded design"
 }}
 """
+    _, types = _genai_mod()
     resp = client.models.generate_content(
         model="gemini-2.5-pro",
         contents=prompt,
@@ -1806,6 +2075,29 @@ def main() -> None:
     custom_exe_path = ""
 
     with st.sidebar:
+        st.subheader("Updates")
+        if st.button("Check & Update", type="primary", use_container_width=True):
+            with st.spinner("Checking GitHub..."):
+                try:
+                    did_update, msg = check_and_update_bot()
+                    if did_update:
+                        st.session_state["update_notice"] = ("ok", msg)
+                        st.rerun()
+                    else:
+                        st.session_state["update_notice"] = ("same", msg)
+                except Exception as exc:
+                    st.session_state["update_notice"] = ("err", str(exc))
+
+        if "update_notice" in st.session_state:
+            u_kind, u_msg = st.session_state.pop("update_notice")
+            if u_kind == "ok":
+                st.success(u_msg)
+            elif u_kind == "same":
+                st.info(u_msg)
+            else:
+                st.error(u_msg)
+
+        st.divider()
         st.subheader("Profiles")
         profiles = load_profiles()
         if profiles:
@@ -1920,7 +2212,7 @@ def main() -> None:
 
         if start_extract:
             if not api_key.strip():
-                st.error("Enter GEMINI_API_KEY in sidebar.")
+                st.error("Set GEMINI_API_KEY in root .env file.")
             elif not portal_url.strip():
                 st.warning("Enter a URL.")
             else:
@@ -2072,7 +2364,7 @@ def main() -> None:
 
         if st.button("Run X-Ray", type="primary", use_container_width=True):
             if not api_key.strip():
-                st.error("Enter GEMINI_API_KEY in sidebar.")
+                st.error("Set GEMINI_API_KEY in root .env file.")
             elif not target_site_url.strip():
                 st.warning("Enter a URL.")
             else:
@@ -2150,7 +2442,7 @@ def main() -> None:
             ])
 
             with tab_tech:
-                tech_df = pd.DataFrame(analysis.get("tech_stack", []))
+                tech_df = _pd().DataFrame(analysis.get("tech_stack", []))
                 if not tech_df.empty:
                     st.dataframe(tech_df, use_container_width=True)
 
@@ -2224,7 +2516,7 @@ def main() -> None:
 
         if st.button("Find Sites", type="primary", use_container_width=True):
             if not api_key.strip():
-                st.error("Enter GEMINI_API_KEY in sidebar.")
+                st.error("Set GEMINI_API_KEY in root .env file.")
             elif not finder_query.strip():
                 st.warning("Enter a website type.")
             else:
@@ -2288,7 +2580,7 @@ def main() -> None:
 
         if st.button("Analyze My Site", type="primary", use_container_width=True):
             if not api_key.strip():
-                st.error("Enter GEMINI_API_KEY in sidebar.")
+                st.error("Set GEMINI_API_KEY in root .env file.")
             else:
                 a_console = LiveHackerConsole(
                     "DESIGN ADVISOR TERMINAL",
@@ -2331,11 +2623,11 @@ def main() -> None:
 
             t_sec, t_pal, t_css, t_prev = st.tabs(["Section Plan", "Colors & Fonts", "Upgrade CSS", "Live Preview"])
             with t_sec:
-                sec_df = pd.DataFrame(rep.get("section_advice", []))
+                sec_df = _pd().DataFrame(rep.get("section_advice", []))
                 if not sec_df.empty:
                     st.dataframe(sec_df, use_container_width=True)
             with t_pal:
-                pal_df = pd.DataFrame(rep.get("recommended_palette", []))
+                pal_df = _pd().DataFrame(rep.get("recommended_palette", []))
                 if not pal_df.empty:
                     st.dataframe(pal_df, use_container_width=True)
                 st.write(rep.get("recommended_fonts", {}))
