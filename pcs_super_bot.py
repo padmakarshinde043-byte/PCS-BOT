@@ -2,7 +2,7 @@
 """
 PCS SUPER BOT — Web Data Extractor & Tech/Design X-Ray Studio
 Stack: Python, Streamlit, Playwright (Stealth), Pandas, BeautifulSoup, OpenPyXL, google-genai
-Models: gemini-2.5-flash (Data/Voice/Planning) & gemini-2.5-pro (Tech & Design X-Ray)
+Models: gemini-4-hydrogen / gemini-3.8-flash (Auto-Fallback for Data, Voice, X-Ray & Design Advisor)
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 if sys.platform.startswith("win"):
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
-BOT_VERSION = "v3.0"
+BOT_VERSION = "v3.1"
 REPO_API_BASE = "https://api.github.com/repos/padmakarshinde043-byte/PCS-BOT/contents"
 REPO_RAW_BASE = "https://raw.githubusercontent.com/padmakarshinde043-byte/PCS-BOT/main"
 SESSION_DIR = os.path.abspath("./pcs_browser_session")
@@ -722,21 +722,79 @@ def normalize_url(raw_url: str) -> str:
     return url
 
 
+TEXT_MODEL_CANDIDATES: Tuple[str, ...] = ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-2.5-flash")
+_RESOLVED_TEXT_MODEL: Optional[str] = None
+
+
+def gemini_generate_content(
+    client: Any,
+    contents: Any,
+    *,
+    response_mime_type: Optional[str] = None,
+    system_instruction: Optional[str] = None,
+    tools: Optional[List[Any]] = None,
+) -> Any:
+    """Call Gemini with automatic 404 model fallback & session caching for the active API key."""
+    global _RESOLVED_TEXT_MODEL
+    _, types = _genai_mod()
+    cfg_kwargs: Dict[str, Any] = {}
+    if response_mime_type:
+        cfg_kwargs["response_mime_type"] = response_mime_type
+    if system_instruction:
+        cfg_kwargs["system_instruction"] = system_instruction
+    if tools:
+        cfg_kwargs["tools"] = tools
+    cfg = types.GenerateContentConfig(**cfg_kwargs) if cfg_kwargs else None
+
+    ordered_models: List[str] = []
+    if _RESOLVED_TEXT_MODEL:
+        ordered_models.append(_RESOLVED_TEXT_MODEL)
+    for m in TEXT_MODEL_CANDIDATES:
+        if m not in ordered_models:
+            ordered_models.append(m)
+
+    last_exc: Optional[Exception] = None
+    for model_name in ordered_models:
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=cfg,
+            )
+            _RESOLVED_TEXT_MODEL = model_name
+            return resp
+        except Exception as exc:
+            err_txt = str(exc).upper()
+            if "404" in err_txt or "NOT_FOUND" in err_txt or "NO LONGER AVAILABLE" in err_txt:
+                last_exc = exc
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("No working Gemini model available for this API key.")
+
+
 def extract_json_block(text: str) -> Dict[str, Any]:
     cleaned = (text or "").strip()
     fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned)
     if fence_match:
         cleaned = fence_match.group(1).strip()
-    return json.loads(cleaned)
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        brace_match = re.search(r"\{[\s\S]*\}", cleaned)
+        if brace_match:
+            return json.loads(brace_match.group(0))
+        raise
 
 
 def transcribe_voice_command(api_key: str, audio_bytes: bytes) -> str:
     client = get_gemini_client(api_key)
     _, types = _genai_mod()
     audio_part = types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav")
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=[
+    response = gemini_generate_content(
+        client,
+        [
             "Transcribe this spoken command accurately into clear English text using ASCII digits (0-9). Return only the text.",
             audio_part,
         ],
@@ -1170,13 +1228,10 @@ HTML:
 {html_snippet[:14000]}
 """
     try:
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.1,
-            ),
+        response = gemini_generate_content(
+            client,
+            prompt,
+            response_mime_type="application/json",
         )
         return extract_json_block(response.text or "{}")
     except Exception:
@@ -1509,13 +1564,10 @@ Return JSON only:
 {{"is_real_data": true, "reason": "short 1-line reason"}}
 """
     try:
-        resp = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.0,
-            ),
+        resp = gemini_generate_content(
+            client,
+            prompt,
+            response_mime_type="application/json",
         )
         verdict = extract_json_block(resp.text or '{"is_real_data": true}')
         return bool(verdict.get("is_real_data", True)), str(verdict.get("reason", "Verified"))
@@ -1549,13 +1601,10 @@ Return JSON only:
   "rows": [ {{...}} ]
 }}
 """
-        resp = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=[prompt, img_part],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.1,
-            ),
+        resp = gemini_generate_content(
+            client,
+            [prompt, img_part],
+            response_mime_type="application/json",
         )
         parsed = normalize_digits_deep(extract_json_block(resp.text or "{}"))
         if isinstance(parsed, dict):
@@ -1589,7 +1638,6 @@ def ai_fallback_extract_rows(
     user_command: str,
     context_meta: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
-    _, types = _genai_mod()
     prompt = f"""
 Extract structured rows from the text below based on the command.
 Command: "{user_command}"
@@ -1599,13 +1647,10 @@ Text:
 {page_text[:15000]}
 """
     try:
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.0,
-            ),
+        response = gemini_generate_content(
+            client,
+            prompt,
+            response_mime_type="application/json",
         )
         parsed = extract_json_block(response.text or '{"rows": []}')
         rows = parsed.get("rows", [])
@@ -1820,7 +1865,7 @@ def run_data_extractor(
                 console.push_feed("L3:SCRIPT", "Checked (no embedded JSON array)", "blue")
 
             progress_cb(0.25, "L4: Planning extraction checklist...")
-            console.push_code("strategy = plan_extraction_strategy(gemini_2_5_flash, active_frame_html)", "blue")
+            console.push_code("strategy = plan_extraction_strategy(gemini_ai, active_frame_html)", "blue")
             strategy = normalize_digits_deep(plan_extraction_strategy(client, html_content, user_command))
             strategy_note = to_english_digits(strategy.get("strategy_summary", ""))
             console.push_feed("PLAN", strategy_note or "Multi-layer checklist ready", "green")
@@ -2413,14 +2458,11 @@ Return valid JSON only:
     desktop_part = types.Part.from_bytes(data=artifacts["desktop_screenshot"], mime_type="image/png")
     mobile_part = types.Part.from_bytes(data=artifacts["mobile_screenshot"], mime_type="image/png")
 
-    response = client.models.generate_content(
-        model="gemini-2.5-pro",
-        contents=[prompt, desktop_part, mobile_part],
-        config=types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            response_mime_type="application/json",
-            temperature=0.25,
-        ),
+    response = gemini_generate_content(
+        client,
+        [prompt, desktop_part, mobile_part],
+        system_instruction=system_instruction,
+        response_mime_type="application/json",
     )
     return normalize_digits_deep(extract_json_block(response.text or "{}"))
 
@@ -2539,7 +2581,7 @@ def find_reference_sites_live(
 ) -> Dict[str, Any]:
     client = get_gemini_client(api_key)
     console.set_step("search", "running", f"Searching: {query}")
-    console.push_code("client.models.generate_content(model='gemini-2.5-flash', tools=[GoogleSearch])", "blue")
+    console.push_code("gemini_generate_content(model='auto', tools=[GoogleSearch])", "blue")
     console.push_feed("SEARCH", f"Query: {query} ({region})", "blue")
 
     prompt = f"""
@@ -2563,13 +2605,10 @@ Return ONLY valid JSON in concise English with ASCII digits (0-9):
 }}
 """
     _, types = _genai_mod()
-    resp = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            tools=[types.Tool(google_search=types.GoogleSearch())],
-            temperature=0.2,
-        ),
+    resp = gemini_generate_content(
+        client,
+        prompt,
+        tools=[types.Tool(google_search=types.GoogleSearch())],
     )
     parsed = normalize_digits_deep(extract_json_block(resp.text or "{}"))
     sites = parsed.get("sites", []) if isinstance(parsed, dict) else []
@@ -2627,8 +2666,14 @@ def audit_my_site_design(
         with sync_playwright() as p:
             browser = p.chromium.launch(**launch_kw)
             page = browser.new_page(viewport={"width": 1440, "height": 900})
-            page.goto(target, wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(600)
+            page.route(
+                "**/*",
+                lambda route: route.abort()
+                if route.request.resource_type in ("image", "media", "font")
+                else route.continue_(),
+            )
+            page.goto(target, wait_until="domcontentloaded", timeout=35000)
+            page.wait_for_timeout(400)
             html_content = page.content()
             browser.close()
     console.set_step("load", "done", f"{len(html_content)} bytes loaded")
@@ -2644,7 +2689,7 @@ def audit_my_site_design(
     console.set_step("inspect", "done", f"{len(sections)} sections")
 
     console.set_step("advise", "running", "Generating Style, Color & Animation Plan")
-    console.push_code("client.models.generate_content(model='gemini-2.5-pro', schema='design_audit')", "blue")
+    console.push_code("gemini_generate_content(model='auto', schema='design_audit')", "blue")
     prompt = f"""
 You are a Senior UI/UX Designer & CSS Architect.
 Target: {source_label}
@@ -2681,14 +2726,10 @@ Return valid JSON in concise English using ASCII digits (0-9):
   "preview_html": "Clean semantic body HTML showcasing the upgraded design"
 }}
 """
-    _, types = _genai_mod()
-    resp = client.models.generate_content(
-        model="gemini-2.5-pro",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.2,
-        ),
+    resp = gemini_generate_content(
+        client,
+        prompt,
+        response_mime_type="application/json",
     )
     result = normalize_digits_deep(extract_json_block(resp.text or "{}"))
     result["source_label"] = source_label
@@ -3051,8 +3092,8 @@ def main() -> None:
                         target_site_url, xray_console, browser_mode, custom_exe_path
                     )
                     prog.progress(0.6, text="Analyzing...")
-                    xray_console.set_step("ai", "running", "Running Gemini 2.5 Pro")
-                    xray_console.push_code(f"analysis = gemini_2_5_pro.analyze(fmt='{code_format}')", "blue")
+                    xray_console.set_step("ai", "running", "Running Gemini AI Analysis")
+                    xray_console.push_code(f"analysis = gemini_generate_content(fmt='{code_format}')", "blue")
                     analysis = analyze_design_with_gemini_pro(api_key, artifacts, design_command, code_format)
                     tech_count = len(analysis.get("tech_stack", []))
                     xray_console.push_feed("AI", f"{tech_count} items + {code_format} ready", "green")
