@@ -923,12 +923,86 @@ def push_to_google_apps_script(webhook_url: str, df: pd.DataFrame) -> Tuple[bool
         return 200 <= resp.status < 300, f"HTTP {resp.status}"
 
 
+def _is_apps_script_banner(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low:
+        return False
+    return (
+        "created by a google apps script user" in low
+        or ("report abuse" in low and "learn more" in low and len(low) < 220)
+    )
+
+
+def wait_for_app_frames(page: Page, max_wait_sec: float = 8.0) -> None:
+    """Wait for nested iframes (e.g. Google Apps Script userHtmlFrame) to populate."""
+    deadline = time.time() + max_wait_sec
+    while time.time() < deadline and not page.is_closed():
+        try:
+            frames = list(page.frames)
+            if len(frames) > 1:
+                for fr in frames:
+                    if fr == page.main_frame:
+                        continue
+                    try:
+                        cnt = fr.locator("select, table, form, input, button").count()
+                        if cnt > 0:
+                            return
+                    except Exception:
+                        pass
+            else:
+                cnt_main = page.locator("select, table, input").count()
+                if cnt_main > 0:
+                    # Wait briefly in case an iframe is still mounting
+                    page.wait_for_timeout(500)
+                    if len(page.frames) == 1:
+                        return
+        except Exception:
+            pass
+        try:
+            page.wait_for_timeout(250)
+        except Exception:
+            break
+
+
+def get_active_content_frame(page: Page) -> Any:
+    """Return the richest frame (handles Google Apps Script sandbox/userHtmlFrame)."""
+    best_frame = page.main_frame
+    best_score = -999
+    try:
+        for fr in page.frames:
+            score = 0
+            try:
+                f_name = (fr.name or "").lower()
+                f_url = (fr.url or "").lower()
+                if "userhtmlframe" in f_name or "googleusercontent.com" in f_url:
+                    score += 40
+                sel_cnt = fr.locator("select").count()
+                tbl_cnt = fr.locator("table").count()
+                btn_cnt = fr.locator("button, input, a").count()
+                score += sel_cnt * 50 + tbl_cnt * 12 + min(btn_cnt, 10) * 3
+                if fr == page.main_frame:
+                    body_txt = (fr.inner_text("body") or "")[:300]
+                    if _is_apps_script_banner(body_txt):
+                        score -= 80
+            except Exception:
+                score = -500
+            if score > best_score:
+                best_score = score
+                best_frame = fr
+    except Exception:
+        return page.main_frame
+    return best_frame
+
+
 def get_combined_page_html(page: Optional[Page]) -> str:
     if not page or page.is_closed():
         return ""
     parts: List[str] = []
+    # Put active child frames FIRST so AI strategy sees real app DOM before outer shell scripts
     try:
-        parts.append(page.content())
+        active_fr = get_active_content_frame(page)
+        if active_fr and active_fr != page.main_frame:
+            parts.append(active_fr.content())
     except Exception:
         pass
     try:
@@ -937,10 +1011,16 @@ def get_combined_page_html(page: Optional[Page]) -> str:
                 continue
             try:
                 f_html = fr.content()
-                if f_html and len(f_html) > 80:
+                if f_html and len(f_html) > 80 and f_html not in parts:
                     parts.append(f_html)
             except Exception:
                 pass
+    except Exception:
+        pass
+    try:
+        main_html = page.content()
+        if main_html and main_html not in parts:
+            parts.append(main_html)
     except Exception:
         pass
     return "\n".join(parts)
@@ -951,21 +1031,21 @@ def get_combined_page_text(page: Optional[Page]) -> str:
         return ""
     parts: List[str] = []
     try:
-        t_main = page.inner_text("body")
-        if t_main:
-            parts.append(t_main)
-    except Exception:
-        pass
-    try:
         for fr in page.frames:
             if fr == page.main_frame:
                 continue
             try:
                 t_fr = fr.inner_text("body")
-                if t_fr and len(t_fr.strip()) > 20:
+                if t_fr and len(t_fr.strip()) > 20 and not _is_apps_script_banner(t_fr):
                     parts.append(t_fr)
             except Exception:
                 pass
+    except Exception:
+        pass
+    try:
+        t_main = page.inner_text("body")
+        if t_main and (not parts or not _is_apps_script_banner(t_main)):
+            parts.append(t_main)
     except Exception:
         pass
     return "\n\n".join(parts)
@@ -1093,6 +1173,8 @@ def parse_tables_with_bs4(
     meta = context_meta or {}
 
     for table in soup.find_all("table"):
+        if _is_apps_script_banner(table.get_text(" ", strip=True)):
+            continue
         headers: List[str] = []
         thead = table.find("thead")
         if thead:
@@ -1108,6 +1190,8 @@ def parse_tables_with_bs4(
                 headers = cell_texts
                 continue
             if not any(cell_texts):
+                continue
+            if _is_apps_script_banner(" ".join(cell_texts)):
                 continue
             if not headers:
                 headers = [f"Column_{i + 1}" for i in range(len(cell_texts))]
@@ -1288,22 +1372,28 @@ def run_data_extractor(
             console.push_code(f"page.goto('{target_url}', wait_until='domcontentloaded')", "green")
             console.push_feed("CONNECT", target_url, "blue")
             page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(800)
+            wait_for_app_frames(page, max_wait_sec=8.0)
+
+            active_frame = get_active_content_frame(page)
 
             if wait_for_login_sec > 0 and not page.is_closed():
-                has_password = page.locator("input[type='password']").count() > 0
+                has_password = active_frame.locator("input[type='password']").count() > 0
                 if has_password:
                     console.push_feed("AUTH", f"Login form detected ({wait_for_login_sec}s wait)", "blue")
                     t_wait = time.time()
                     while (time.time() - t_wait) < wait_for_login_sec:
                         if page.is_closed():
                             raise RuntimeError("Browser window was closed by user.")
-                        if page.locator("input[type='password']").count() == 0:
+                        active_frame = get_active_content_frame(page)
+                        if active_frame.locator("input[type='password']").count() == 0:
                             console.push_feed("AUTH", "Login complete", "green")
                             break
                         page.wait_for_timeout(250)
                 else:
-                    page.wait_for_timeout(min(wait_for_login_sec, 2) * 1000)
+                    page.wait_for_timeout(min(wait_for_login_sec, 1) * 600)
+
+            wait_for_app_frames(page, max_wait_sec=4.0)
+            active_frame = get_active_content_frame(page)
 
             console.set_step("launch", "done", "Portal Connected")
             console.set_step("plan", "running", "Scanning DOM Selectors")
@@ -1319,10 +1409,22 @@ def run_data_extractor(
 
             console.set_step("extract", "running", "Capturing Live Rows")
 
-            selectors: List[str] = [s for s in strategy.get("dropdown_selectors", []) if s]
+            def _resolve_target_frame() -> Any:
+                return get_active_content_frame(page) if page and not page.is_closed() else active_frame
+
+            raw_selectors: List[str] = [s for s in strategy.get("dropdown_selectors", []) if s]
+            # Verify AI selectors exist in active_frame, otherwise auto-detect all <select> elements
+            selectors: List[str] = []
+            cur_frame = _resolve_target_frame()
+            for s in raw_selectors:
+                try:
+                    if cur_frame.locator(s).count() > 0:
+                        selectors.append(s)
+                except Exception:
+                    pass
             if not selectors:
-                sel_count = page.locator("select").count()
-                selectors = [f"select >> nth={i}" for i in range(min(sel_count, 3))]
+                sel_count = cur_frame.locator("select").count()
+                selectors = [f"select >> nth={i}" for i in range(min(sel_count, 6))]
 
             submit_sel = strategy.get("submit_button_selector", "") or ""
             next_sel = strategy.get("next_page_selector", "") or ""
@@ -1330,7 +1432,8 @@ def run_data_extractor(
             def collect_current_pages(meta: Dict[str, str]) -> List[Dict[str, Any]]:
                 out_rows: List[Dict[str, Any]] = []
                 for p_idx in range(1, max_pages + 1):
-                    human_delay(0.7, 1.4)
+                    human_delay(0.5, 1.0)
+                    fr_now = _resolve_target_frame()
                     while sniffed_json_queue:
                         j_payload = sniffed_json_queue.pop(0)
                         j_rows = extract_records_from_json_payload(
@@ -1353,26 +1456,31 @@ def run_data_extractor(
                         console.push_feed("ROW", f"Page {p_idx} (+{len(table_rows)}): {sample_vals[:90]}", "green")
                     elif not out_rows:
                         txt = get_combined_page_text(page)
-                        ai_rows = ai_fallback_extract_rows(
-                            client, txt, user_command, context_meta={**meta, "Page": str(p_idx)}
-                        )
-                        out_rows.extend(ai_rows)
-                        if ai_rows:
-                            console.push_feed("AI", f"Extracted {len(ai_rows)} rows", "blue")
+                        if txt.strip():
+                            ai_rows = ai_fallback_extract_rows(
+                                client, txt, user_command, context_meta={**meta, "Page": str(p_idx)}
+                            )
+                            if ai_rows:
+                                out_rows.extend(ai_rows)
+                                console.push_feed("AI", f"Extracted {len(ai_rows)} rows", "blue")
+                            elif meta:
+                                out_rows.append({**meta, "Page": str(p_idx), "Captured_Text": to_english_digits(txt[:300])})
 
                     moved = False
                     for n_sel in [s for s in [
                         next_sel,
                         "a:has-text('Next')",
                         "button:has-text('Next')",
+                        "button:has-text('पुढे')",
+                        "a:has-text('पुढे')",
                         "li.next:not(.disabled) a",
                     ] if s]:
                         try:
-                            loc = page.locator(n_sel).first  # type: ignore
+                            loc = fr_now.locator(n_sel).first  # type: ignore
                             if loc.count() > 0 and loc.is_visible() and loc.is_enabled():
-                                console.push_code(f"page.locator(\"{n_sel}\").click()", "blue")
+                                console.push_code(f"frame.locator(\"{n_sel}\").click()", "blue")
                                 loc.click(timeout=4000)
-                                page.wait_for_load_state("networkidle", timeout=7000)  # type: ignore
+                                page.wait_for_timeout(1000)
                                 moved = True
                                 break
                         except Exception:
@@ -1384,14 +1492,25 @@ def run_data_extractor(
             def get_opts(sel: str) -> List[Tuple[str, str]]:
                 opts: List[Tuple[str, str]] = []
                 try:
-                    opt_loc = page.locator(f"{sel} option")  # type: ignore
+                    fr_now = _resolve_target_frame()
+                    # Wait briefly if dependent dropdown is still loading options
+                    for _ in range(8):
+                        opt_loc = fr_now.locator(f"{sel} option")
+                        if opt_loc.count() > 1:
+                            break
+                        page.wait_for_timeout(250)
+                    opt_loc = fr_now.locator(f"{sel} option")
                     for i in range(opt_loc.count()):
                         val = (opt_loc.nth(i).get_attribute("value") or "").strip()
                         lbl = (opt_loc.nth(i).inner_text() or "").strip()
-                        if any(w in lbl.lower() for w in ["--select", "select ", "choose"]):
+                        low = lbl.lower()
+                        if (not val and not lbl) or any(
+                            w in low for w in ["--select", "select ", "choose", "निवडा", "-- निवडा"]
+                        ):
                             continue
-                        if val or lbl:
-                            opts.append((val, lbl))
+                        if not val and low.startswith("--"):
+                            continue
+                        opts.append((val, lbl))
                 except Exception:
                     pass
                 return opts[:max_options_per_level]
@@ -1403,12 +1522,24 @@ def run_data_extractor(
                         console.push_feed("RESUME", f"Skipped: {path_key}", "blue")
                         return
 
-                    for btn_sel in [s for s in [submit_sel, "button[type='submit']", "input[type='submit']"] if s]:
+                    fr_now = _resolve_target_frame()
+                    clicked_next_step = False
+                    for btn_sel in [s for s in [
+                        submit_sel,
+                        "button[type='submit']",
+                        "input[type='submit']",
+                        "button:has-text('पुढे')",
+                        "button:has-text('शोधा')",
+                        "button:has-text('Search')",
+                        "button:has-text('Submit')",
+                        "button:has-text('Next')",
+                    ] if s]:
                         try:
-                            btn = page.locator(btn_sel).first  # type: ignore
+                            btn = fr_now.locator(btn_sel).first  # type: ignore
                             if btn.count() > 0 and btn.is_visible() and btn.is_enabled():
                                 btn.click(timeout=4000)
-                                page.wait_for_load_state("networkidle", timeout=7000)  # type: ignore
+                                page.wait_for_timeout(1200)
+                                clicked_next_step = True
                                 break
                         except Exception:
                             continue
@@ -1419,6 +1550,24 @@ def run_data_extractor(
                         completed_paths.append(path_key)
                         save_checkpoint(target_url, completed_paths, records)
                         console.push_feed("SAVE", f"Checkpoint ({len(records)} rows): {path_key}", "blue")
+
+                    if clicked_next_step and selectors:
+                        try:
+                            fr_after = _resolve_target_frame()
+                            still_there = fr_after.locator(selectors[-1]).count() > 0
+                            if not still_there:
+                                for back_sel in [
+                                    "button:has-text('मागे')",
+                                    "button:has-text('Back')",
+                                    "button:has-text('Previous')",
+                                ]:
+                                    back_btn = fr_after.locator(back_sel).first  # type: ignore
+                                    if back_btn.count() > 0 and back_btn.is_visible() and back_btn.is_enabled():
+                                        back_btn.click(timeout=3000)
+                                        page.wait_for_timeout(800)
+                                        break
+                        except Exception:
+                            pass
                     return
 
                 sel = selectors[level]
@@ -1431,13 +1580,14 @@ def run_data_extractor(
                     if level == 0:
                         pct = 0.25 + 0.65 * ((idx + 1) / max(len(opts), 1))
                         progress_cb(min(pct, 0.92), f"Step {idx + 1}/{len(opts)}: {lbl}")
-                    console.push_code(f"page.select_option('{sel}', value='{val}')  # {lbl}", "blue")
+                    console.push_code(f"frame.select_option('{sel}', value='{val}')  # {lbl}", "blue")
                     console.push_feed(f"L{level + 1}", f"{lbl} ({idx + 1}/{len(opts)})", "blue")
                     try:
-                        page.select_option(sel, value=val, timeout=5000)  # type: ignore
-                        human_delay(0.9, 1.8)
+                        fr_now = _resolve_target_frame()
+                        fr_now.locator(sel).first.select_option(value=val, timeout=5000)
+                        page.wait_for_timeout(600)
                         try:
-                            page.wait_for_load_state("networkidle", timeout=5000)  # type: ignore
+                            page.wait_for_load_state("networkidle", timeout=3500)  # type: ignore
                         except Exception:
                             pass
                         walk(level + 1, {**meta, f"Level_{level + 1}": lbl}, [*path_parts, lbl])
