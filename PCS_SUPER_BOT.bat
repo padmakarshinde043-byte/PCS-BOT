@@ -7,8 +7,20 @@ set "BOT_PORT=8501"
 set "BOT_URL=http://127.0.0.1:%BOT_PORT%"
 set "REPO_RAW=https://raw.githubusercontent.com/padmakarshinde043-byte/PCS-BOT/main"
 
+set "PYTHONUTF8=1"
+set "PYTHONUNBUFFERED=1"
+set "STREAMLIT_SERVER_HEADLESS=true"
+set "STREAMLIT_BROWSER_GATHER_USAGE_STATS=false"
+
 if not exist "%BOT_DIR%" mkdir "%BOT_DIR%"
 cd /d "%BOT_DIR%"
+
+REM Prevent Streamlit first-run email prompt from blocking startup
+if not exist "%USERPROFILE%\.streamlit" mkdir "%USERPROFILE%\.streamlit"
+if not exist "%USERPROFILE%\.streamlit\credentials.toml" (
+    echo [general]> "%USERPROFILE%\.streamlit\credentials.toml"
+    echo email = "">> "%USERPROFILE%\.streamlit\credentials.toml"
+)
 
 echo ========================================================
 echo   PCS SUPER BOT - Auto Update ^& Chromium Launcher
@@ -87,7 +99,6 @@ if defined PY_EXE goto :py_found
 echo       Streamlit not found. Running one-time automatic setup...
 if not defined BASE_PY (
     echo [ERROR] Real Python 3.10+ was not found on this PC.
-    echo         (Microsoft Store Python alias is skipped automatically.)
     echo         Please install Python from https://www.python.org/downloads/
     echo         and check "Add Python to PATH".
     pause
@@ -188,10 +199,11 @@ if defined BROWSER_EXE (
 
 set "PCS_BROWSER_EXE=%BROWSER_EXE%"
 set "PCS_BOT_URL=%BOT_URL%"
+set "PCS_BOT_PORT=%BOT_PORT%"
 set "PCS_UI_PROFILE=%BOT_DIR%\.pcs_ui_profile"
 
-REM Fast check if PCS SUPER BOT is already running on port 8501
-"%PY_EXE%" -c "import os,urllib.request,sys; r=urllib.request.urlopen(os.environ['PCS_BOT_URL']+'/_stcore/health',timeout=1); sys.exit(0 if r.status==200 else 1)" >nul 2>&1
+REM Proxy-free TCP check if PCS SUPER BOT is already running on port 8501
+"%PY_EXE%" -c "import os,socket,sys; s=socket.create_connection(('127.0.0.1',int(os.environ['PCS_BOT_PORT'])),timeout=0.5); s.close(); sys.exit(0)" >nul 2>&1
 if %errorlevel%==0 (
     echo.
     echo [4/4] Bot is already running - opening new Chromium window...
@@ -209,32 +221,35 @@ echo [4/4] Starting PCS SUPER BOT (Chromium opens automatically when ready)...
 echo       Keep this window open while using the bot. Close it to stop the bot.
 echo.
 
-echo import os, time, urllib.request, subprocess, webbrowser > "%BOT_DIR%\.launch_ui.py"
+echo import os, time, socket, subprocess, webbrowser > "%BOT_DIR%\.launch_ui.py"
+echo port = int(os.environ["PCS_BOT_PORT"]) >> "%BOT_DIR%\.launch_ui.py"
 echo u = os.environ["PCS_BOT_URL"] >> "%BOT_DIR%\.launch_ui.py"
 echo b = os.environ.get("PCS_BROWSER_EXE", "") >> "%BOT_DIR%\.launch_ui.py"
 echo p = os.environ["PCS_UI_PROFILE"] >> "%BOT_DIR%\.launch_ui.py"
 echo ready = False >> "%BOT_DIR%\.launch_ui.py"
-echo for _ in range(150): >> "%BOT_DIR%\.launch_ui.py"
+echo for _ in range(240): >> "%BOT_DIR%\.launch_ui.py"
 echo     try: >> "%BOT_DIR%\.launch_ui.py"
-echo         if urllib.request.urlopen(u + "/_stcore/health", timeout=1).status == 200: >> "%BOT_DIR%\.launch_ui.py"
-echo             ready = True >> "%BOT_DIR%\.launch_ui.py"
-echo             break >> "%BOT_DIR%\.launch_ui.py"
+echo         s = socket.create_connection(("127.0.0.1", port), timeout=0.5) >> "%BOT_DIR%\.launch_ui.py"
+echo         s.close() >> "%BOT_DIR%\.launch_ui.py"
+echo         ready = True >> "%BOT_DIR%\.launch_ui.py"
+echo         break >> "%BOT_DIR%\.launch_ui.py"
 echo     except Exception: >> "%BOT_DIR%\.launch_ui.py"
-echo         time.sleep(0.4) >> "%BOT_DIR%\.launch_ui.py"
+echo         time.sleep(0.5) >> "%BOT_DIR%\.launch_ui.py"
 echo if ready: >> "%BOT_DIR%\.launch_ui.py"
+echo     time.sleep(0.6) >> "%BOT_DIR%\.launch_ui.py"
 echo     if b and os.path.exists(b): >> "%BOT_DIR%\.launch_ui.py"
-echo         subprocess.Popen([b, "--new-window", "--app=" + u, "--user-data-dir=" + p, "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--window-size=1360,860"]) >> "%BOT_DIR%\.launch_ui.py"
+echo         print("[UI] Server ready! Opening Chromium window...", flush=True) >> "%BOT_DIR%\.launch_ui.py"
+echo         flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) >> "%BOT_DIR%\.launch_ui.py"
+echo         subprocess.Popen([b, "--new-window", "--app=" + u, "--user-data-dir=" + p, "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--window-size=1360,860"], creationflags=flags) >> "%BOT_DIR%\.launch_ui.py"
 echo     else: >> "%BOT_DIR%\.launch_ui.py"
+echo         print("[UI] Server ready! Opening default browser...", flush=True) >> "%BOT_DIR%\.launch_ui.py"
 echo         webbrowser.open(u) >> "%BOT_DIR%\.launch_ui.py"
+echo else: >> "%BOT_DIR%\.launch_ui.py"
+echo     print("[UI] Timed out waiting for Streamlit on port " + str(port), flush=True) >> "%BOT_DIR%\.launch_ui.py"
 
-set "PYW_EXE=%PY_EXE:python.exe=pythonw.exe%"
-if exist "%PYW_EXE%" (
-    start "" "%PYW_EXE%" "%BOT_DIR%\.launch_ui.py"
-) else (
-    start "" /min "%PY_EXE%" "%BOT_DIR%\.launch_ui.py"
-)
+start /B "" "%PY_EXE%" -u "%BOT_DIR%\.launch_ui.py"
 
-"%PY_EXE%" -m streamlit run pcs_super_bot.py --server.port %BOT_PORT% --server.address 127.0.0.1 --server.headless true --browser.gatherUsageStats false
+"%PY_EXE%" -u -m streamlit run pcs_super_bot.py --server.port %BOT_PORT% --server.address 127.0.0.1 --server.headless true --browser.gatherUsageStats false < nul
 
 echo.
 echo Bot stopped. Press any key to close this window...
