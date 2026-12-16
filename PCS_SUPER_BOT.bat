@@ -300,7 +300,7 @@ echo     print("[UI] Timed out waiting for Streamlit on port " + str(port), flus
 
 start /B "" "%PY_EXE%" -u "%BOT_DIR%\.launch_ui.py"
 
-"%PY_EXE%" -u -m streamlit run pcs_super_bot.py --server.port %BOT_PORT% --server.address 127.0.0.1 --server.headless true --server.fileWatcherType none --server.runOnSave false --server.enableCORS false --server.enableXsrfProtection false --browser.gatherUsageStats false --theme.base dark --theme.backgroundColor "#070B14" --theme.secondaryBackgroundColor "#0B1220" --theme.textColor "#E2E8F0" --theme.primaryColor "#38BDF8" --client.toolbarMode minimal < nul
+"%PY_EXE%" -u -m streamlit run pcs_super_bot.py --server.port %BOT_PORT% --server.address 127.0.0.1 --server.headless true --server.runOnSave false --server.enableCORS false --server.enableXsrfProtection false --browser.gatherUsageStats false --theme.base dark --theme.backgroundColor "#070B14" --theme.secondaryBackgroundColor "#0B1220" --theme.textColor "#E2E8F0" --theme.primaryColor "#38BDF8" --client.toolbarMode minimal < nul
 
 echo.
 echo Bot stopped. Press any key to close this window...

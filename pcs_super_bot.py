@@ -38,6 +38,8 @@ if TYPE_CHECKING:
 if sys.platform.startswith("win"):
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
+BOT_VERSION = "v2.7"
+REPO_API_BASE = "https://api.github.com/repos/padmakarshinde043-byte/PCS-BOT/contents"
 REPO_RAW_BASE = "https://raw.githubusercontent.com/padmakarshinde043-byte/PCS-BOT/main"
 SESSION_DIR = os.path.abspath("./pcs_browser_session")
 CHECKPOINT_FILE = os.path.abspath("./pcs_checkpoints.json")
@@ -188,10 +190,11 @@ def ensure_warm_cdp_browser(port: int = CDP_DEBUG_PORT) -> bool:
         "--disable-sync",
         "--disable-background-networking",
         "--disable-gpu",
-        "--no-sandbox",
         "--start-maximized",
         "about:blank",
     ]
+    if "ms-playwright" in exe.lower():
+        cmd.append("--no-sandbox")
     flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
     try:
         subprocess.Popen(cmd, creationflags=flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -205,22 +208,49 @@ def ensure_warm_cdp_browser(port: int = CDP_DEBUG_PORT) -> bool:
     return False
 
 
+def _download_github_file(filename: str) -> bytes:
+    """Download latest file directly from GitHub API (no CDN cache), fallback to raw."""
+    ts = int(time.time())
+    urls = [
+        (
+            f"{REPO_API_BASE}/{filename}?ref=main&t={ts}",
+            {
+                "User-Agent": "PCS-SUPER-BOT-Updater",
+                "Accept": "application/vnd.github.raw",
+                "Cache-Control": "no-cache",
+            },
+        ),
+        (
+            f"{REPO_RAW_BASE}/{filename}?t={ts}",
+            {
+                "User-Agent": "PCS-SUPER-BOT-Updater",
+                "Cache-Control": "no-cache",
+            },
+        ),
+    ]
+    last_err: Optional[Exception] = None
+    for url, headers in urls:
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = resp.read()
+                if data:
+                    return data
+        except Exception as exc:
+            last_err = exc
+    raise RuntimeError(f"GitHub download failed for {filename}: {last_err}")
+
+
 def check_and_update_bot() -> Tuple[bool, str]:
     """Check GitHub for latest pcs_super_bot.py and PCS_SUPER_BOT.bat updates."""
     bot_dir = os.path.dirname(os.path.abspath(__file__))
     py_path = os.path.abspath(__file__)
     bat_path = os.path.join(bot_dir, "PCS_SUPER_BOT.bat")
     desktop_bat = os.path.join(os.path.expanduser("~"), "Desktop", "PCS_SUPER_BOT.bat")
-    ts = int(time.time())
 
     updated_parts: List[str] = []
 
-    req_py = urllib.request.Request(
-        f"{REPO_RAW_BASE}/pcs_super_bot.py?t={ts}",
-        headers={"User-Agent": "PCS-SUPER-BOT-Updater", "Cache-Control": "no-cache"},
-    )
-    with urllib.request.urlopen(req_py, timeout=15) as resp:
-        new_py = resp.read()
+    new_py = _download_github_file("pcs_super_bot.py")
     if len(new_py) < 2000 or b"def main()" not in new_py:
         raise RuntimeError("Invalid update file received from GitHub.")
 
@@ -238,12 +268,8 @@ def check_and_update_bot() -> Tuple[bool, str]:
         updated_parts.append("pcs_super_bot.py")
 
     try:
-        req_bat = urllib.request.Request(
-            f"{REPO_RAW_BASE}/PCS_SUPER_BOT.bat?t={ts}",
-            headers={"User-Agent": "PCS-SUPER-BOT-Updater", "Cache-Control": "no-cache"},
-        )
-        with urllib.request.urlopen(req_bat, timeout=10) as resp:
-            new_bat = resp.read().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        new_bat_raw = _download_github_file("PCS_SUPER_BOT.bat")
+        new_bat = new_bat_raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
         if b"PCS SUPER BOT" in new_bat:
             old_bat = b""
             if os.path.isfile(bat_path):
@@ -1395,6 +1421,36 @@ def run_data_extractor(
             wait_for_app_frames(page, max_wait_sec=4.0)
             active_frame = get_active_content_frame(page)
 
+            # Auto-advance welcome / instruction screens (e.g. "मार्गदर्शक तत्त्वे" -> click "पुढे")
+            for _step_try in range(2):
+                try:
+                    if active_frame.locator("select").count() > 0:
+                        break
+                    advanced = False
+                    for intro_btn_sel in [
+                        "button:has-text('पुढे')",
+                        "button:has-text('सुरू करा')",
+                        "button:has-text('पुढे जा')",
+                        "button:has-text('Continue')",
+                        "button:has-text('Start')",
+                        "button:has-text('Proceed')",
+                        "button:has-text('Next')",
+                    ]:
+                        intro_btn = active_frame.locator(intro_btn_sel).first  # type: ignore
+                        if intro_btn.count() > 0 and intro_btn.is_visible() and intro_btn.is_enabled():
+                            console.push_code(f"frame.locator(\"{intro_btn_sel}\").click()  # skip intro", "blue")
+                            console.push_feed("WIZARD", "Skipping welcome screen -> next step", "blue")
+                            intro_btn.click(timeout=4000)
+                            page.wait_for_timeout(900)
+                            wait_for_app_frames(page, max_wait_sec=4.0)
+                            active_frame = get_active_content_frame(page)
+                            advanced = True
+                            break
+                    if not advanced:
+                        break
+                except Exception:
+                    break
+
             console.set_step("launch", "done", "Portal Connected")
             console.set_step("plan", "running", "Scanning DOM Selectors")
 
@@ -1429,6 +1485,35 @@ def run_data_extractor(
             submit_sel = strategy.get("submit_button_selector", "") or ""
             next_sel = strategy.get("next_page_selector", "") or ""
 
+            def extract_form_inputs_text(fr_obj: Any) -> str:
+                try:
+                    pairs = fr_obj.evaluate(
+                        """() => {
+                            const out = [];
+                            document.querySelectorAll('input, textarea, select').forEach((el) => {
+                                const type = (el.type || '').toLowerCase();
+                                if (type === 'hidden' || type === 'submit' || type === 'button') return;
+                                let val = '';
+                                if (el.tagName === 'SELECT') {
+                                    const opt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+                                    val = opt ? opt.textContent.trim() : el.value;
+                                } else {
+                                    val = (el.value || '').trim();
+                                }
+                                if (!val) return;
+                                const lblEl = el.id ? document.querySelector(`label[for="${el.id}"]`) : null;
+                                const nearLbl = lblEl ? lblEl.textContent.trim() : (el.closest('div,td,tr,label')?.querySelector('label')?.textContent.trim() || el.placeholder || el.name || el.id || 'Field');
+                                out.push(`${nearLbl.replace(/\\s+/g, ' ')}: ${val}`);
+                            });
+                            return out.slice(0, 60);
+                        }"""
+                    )
+                    if isinstance(pairs, list) and pairs:
+                        return "\n".join(str(x) for x in pairs)
+                except Exception:
+                    pass
+                return ""
+
             def collect_current_pages(meta: Dict[str, str]) -> List[Dict[str, Any]]:
                 out_rows: List[Dict[str, Any]] = []
                 for p_idx in range(1, max_pages + 1):
@@ -1456,15 +1541,17 @@ def run_data_extractor(
                         console.push_feed("ROW", f"Page {p_idx} (+{len(table_rows)}): {sample_vals[:90]}", "green")
                     elif not out_rows:
                         txt = get_combined_page_text(page)
-                        if txt.strip():
+                        form_vals_txt = extract_form_inputs_text(fr_now)
+                        combined_txt = f"{txt}\n\n[FORM FIELDS]\n{form_vals_txt}".strip() if form_vals_txt else txt
+                        if combined_txt.strip():
                             ai_rows = ai_fallback_extract_rows(
-                                client, txt, user_command, context_meta={**meta, "Page": str(p_idx)}
+                                client, combined_txt, user_command, context_meta={**meta, "Page": str(p_idx)}
                             )
                             if ai_rows:
                                 out_rows.extend(ai_rows)
                                 console.push_feed("AI", f"Extracted {len(ai_rows)} rows", "blue")
                             elif meta:
-                                out_rows.append({**meta, "Page": str(p_idx), "Captured_Text": to_english_digits(txt[:300])})
+                                out_rows.append({**meta, "Page": str(p_idx), "Captured_Text": to_english_digits(combined_txt[:300])})
 
                     moved = False
                     for n_sel in [s for s in [
@@ -2226,6 +2313,7 @@ def main() -> None:
 
     with st.sidebar:
         st.subheader("Updates")
+        st.caption(f"Version: {BOT_VERSION}")
         if st.button("Check & Update", type="primary", use_container_width=True):
             with st.spinner("Checking GitHub..."):
                 try:
