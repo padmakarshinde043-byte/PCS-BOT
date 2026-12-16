@@ -33,6 +33,7 @@ from playwright.sync_api import BrowserContext, Page, sync_playwright
 if sys.platform.startswith("win"):
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"), override=False)
 load_dotenv()
 
 SESSION_DIR = os.path.abspath("./pcs_browser_session")
@@ -166,13 +167,26 @@ CUSTOM_CSS = """
 @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
 
 :root {
-    color-scheme: dark;
+    color-scheme: dark !important;
 }
 
 .stApp, [data-testid="stAppViewContainer"] {
     background-color: #070B14 !important;
     color: #E2E8F0 !important;
     font-family: 'Plus Jakarta Sans', sans-serif !important;
+}
+
+[data-testid="stHeader"] {
+    background-color: #070B14 !important;
+}
+
+#MainMenu,
+[data-testid="stMainMenu"],
+[data-testid="stAppDeployButton"],
+[data-testid="stToolbarActions"],
+footer {
+    display: none !important;
+    visibility: hidden !important;
 }
 
 [data-testid="stSidebar"] {
@@ -1729,40 +1743,11 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    browser_mode = "Playwright Chromium (Fast)"
+    custom_exe_path = ""
+
     with st.sidebar:
-        st.header("Settings")
-        env_key = os.environ.get("GEMINI_API_KEY", "")
-        api_key = st.text_input("Gemini API Key", value=env_key, type="password")
-
-        st.divider()
-        st.subheader("Browser")
-        browser_mode = st.selectbox(
-            "Browser Engine",
-            options=[
-                "Playwright Chromium (Fast)",
-                "Custom Chromium (.exe Path)",
-                "System Chrome",
-            ],
-            index=0,
-        )
-        custom_exe_path = ""
-        if browser_mode == "Custom Chromium (.exe Path)":
-            custom_exe_path = st.text_input(
-                "Chromium .exe Path",
-                value=st.session_state.get("custom_chromium_exe", detect_local_chromium_path()),
-                placeholder=r"C:\Users\...\Chromium\Application\chrome.exe",
-            )
-            st.session_state["custom_chromium_exe"] = custom_exe_path
-
-        if st.button("Test Browser", use_container_width=True):
-            with st.spinner("Launching browser..."):
-                try:
-                    open_ms, held_sec = test_browser_launch(browser_mode, custom_exe_path)
-                    st.success(f"Opened in {open_ms} ms · Closed detected ({held_sec}s).")
-                except Exception as exc:
-                    st.error(f"Error: {exc}")
-
-        st.divider()
         st.subheader("Profiles")
         profiles = load_profiles()
         if profiles:

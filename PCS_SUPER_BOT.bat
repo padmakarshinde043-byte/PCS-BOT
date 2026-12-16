@@ -138,15 +138,17 @@ if %errorlevel% neq 0 (
 echo       Python ready: %PY_EXE%
 
 echo.
-echo [3/4] Locating lightweight Chromium browser...
+echo [3/4] Locating modern Chromium / Chrome browser...
 set "BROWSER_EXE="
+set "FALLBACK_BROWSER="
+set "IS_PLAYWRIGHT_BROWSER=0"
 
 if exist "%BOT_DIR%\chromium_path.txt" (
     set /p CUSTOM_BROWSER=<"%BOT_DIR%\chromium_path.txt"
     if exist "!CUSTOM_BROWSER!" set "BROWSER_EXE=!CUSTOM_BROWSER!"
 )
 
-REM Priority 1: Standalone Chromium installations
+REM Priority 1: Standalone Desktop Chromium installations
 for %%B in (
     "%LOCALAPPDATA%\Chromium\Application\chrome.exe"
     "%PROGRAMFILES%\Chromium\Application\chrome.exe"
@@ -162,26 +164,21 @@ for %%B in (
     if not defined BROWSER_EXE if exist %%~B set "BROWSER_EXE=%%~B"
 )
 
-REM Priority 2: Playwright Chromium (fast & lightweight)
-if not defined BROWSER_EXE (
-    for /f "delims=" %%D in ('dir /b /ad /o-n "%LOCALAPPDATA%\ms-playwright\chromium-*" 2^>nul') do (
-        if not defined BROWSER_EXE if exist "%LOCALAPPDATA%\ms-playwright\%%D\chrome-win64\chrome.exe" set "BROWSER_EXE=%LOCALAPPDATA%\ms-playwright\%%D\chrome-win64\chrome.exe"
-        if not defined BROWSER_EXE if exist "%LOCALAPPDATA%\ms-playwright\%%D\chrome-win\chrome.exe" set "BROWSER_EXE=%LOCALAPPDATA%\ms-playwright\%%D\chrome-win\chrome.exe"
-    )
+REM Locate Google Chrome (stable fallback and primary isolated New App Window engine)
+for %%B in (
+    "%PROGRAMFILES%\Google\Chrome\Application\chrome.exe"
+    "%PROGRAMFILES(X86)%\Google\Chrome\Application\chrome.exe"
+    "%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"
+) do (
+    if not defined FALLBACK_BROWSER if exist %%~B set "FALLBACK_BROWSER=%%~B"
 )
 
-REM Priority 3: Google Chrome (opens in dedicated new app window)
-if not defined BROWSER_EXE (
-    for %%B in (
-        "%PROGRAMFILES%\Google\Chrome\Application\chrome.exe"
-        "%PROGRAMFILES(X86)%\Google\Chrome\Application\chrome.exe"
-        "%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"
-    ) do (
-        if not defined BROWSER_EXE if exist %%~B set "BROWSER_EXE=%%~B"
-    )
+REM Priority 2: Google Chrome in lightweight isolated New App Window
+if not defined BROWSER_EXE if defined FALLBACK_BROWSER (
+    set "BROWSER_EXE=%FALLBACK_BROWSER%"
 )
 
-REM Priority 4: Modern Chromium Edge (never Legacy Edge / IE)
+REM Priority 3: Modern Chromium Edge (never Legacy Edge / IE)
 if not defined BROWSER_EXE (
     for %%B in (
         "%PROGRAMFILES(X86)%\Microsoft\Edge\Application\msedge.exe"
@@ -191,13 +188,29 @@ if not defined BROWSER_EXE (
     )
 )
 
+REM Priority 4: Playwright Chromium (last resort with GPU/sandbox safety flags)
+if not defined BROWSER_EXE (
+    for /f "delims=" %%D in ('dir /b /ad /o-n "%LOCALAPPDATA%\ms-playwright\chromium-*" 2^>nul') do (
+        if not defined BROWSER_EXE if exist "%LOCALAPPDATA%\ms-playwright\%%D\chrome-win64\chrome.exe" (
+            set "BROWSER_EXE=%LOCALAPPDATA%\ms-playwright\%%D\chrome-win64\chrome.exe"
+            set "IS_PLAYWRIGHT_BROWSER=1"
+        )
+        if not defined BROWSER_EXE if exist "%LOCALAPPDATA%\ms-playwright\%%D\chrome-win\chrome.exe" (
+            set "BROWSER_EXE=%LOCALAPPDATA%\ms-playwright\%%D\chrome-win\chrome.exe"
+            set "IS_PLAYWRIGHT_BROWSER=1"
+        )
+    )
+)
+
 if defined BROWSER_EXE (
     echo       Browser ready: %BROWSER_EXE%
 ) else (
-    echo       Chromium not found - falling back to system default browser.
+    echo       Chromium/Chrome not found - falling back to system default browser.
 )
 
 set "PCS_BROWSER_EXE=%BROWSER_EXE%"
+set "PCS_FALLBACK_BROWSER=%FALLBACK_BROWSER%"
+set "PCS_IS_PW=%IS_PLAYWRIGHT_BROWSER%"
 set "PCS_BOT_URL=%BOT_URL%"
 set "PCS_BOT_PORT=%BOT_PORT%"
 set "PCS_UI_PROFILE=%BOT_DIR%\.pcs_ui_profile"
@@ -206,9 +219,13 @@ REM Proxy-free TCP check if PCS SUPER BOT is already running on port 8501
 "%PY_EXE%" -c "import os,socket,sys; s=socket.create_connection(('127.0.0.1',int(os.environ['PCS_BOT_PORT'])),timeout=0.5); s.close(); sys.exit(0)" >nul 2>&1
 if %errorlevel%==0 (
     echo.
-    echo [4/4] Bot is already running - opening new Chromium window...
+    echo [4/4] Bot is already running - opening new app window...
     if defined BROWSER_EXE (
-        start "" "%BROWSER_EXE%" --new-window --app="%BOT_URL%" --user-data-dir="%PCS_UI_PROFILE%" --no-first-run --no-default-browser-check --disable-extensions --window-size=1360,860
+        if "%IS_PLAYWRIGHT_BROWSER%"=="1" (
+            start "" "%BROWSER_EXE%" --new-window --disable-gpu --no-sandbox --user-data-dir="%PCS_UI_PROFILE%" "%BOT_URL%"
+        ) else (
+            start "" "%BROWSER_EXE%" --new-window --app="%BOT_URL%" --user-data-dir="%PCS_UI_PROFILE%" --no-first-run --no-default-browser-check --disable-extensions --window-size=1360,860
+        )
     ) else (
         start "" "%BOT_URL%"
     )
@@ -217,7 +234,7 @@ if %errorlevel%==0 (
 )
 
 echo.
-echo [4/4] Starting PCS SUPER BOT (Chromium opens automatically when ready)...
+echo [4/4] Starting PCS SUPER BOT (New browser window opens automatically)...
 echo       Keep this window open while using the bot. Close it to stop the bot.
 echo.
 
@@ -225,7 +242,16 @@ echo import os, time, socket, subprocess, webbrowser > "%BOT_DIR%\.launch_ui.py"
 echo port = int(os.environ["PCS_BOT_PORT"]) >> "%BOT_DIR%\.launch_ui.py"
 echo u = os.environ["PCS_BOT_URL"] >> "%BOT_DIR%\.launch_ui.py"
 echo b = os.environ.get("PCS_BROWSER_EXE", "") >> "%BOT_DIR%\.launch_ui.py"
+echo fb = os.environ.get("PCS_FALLBACK_BROWSER", "") >> "%BOT_DIR%\.launch_ui.py"
+echo is_pw = os.environ.get("PCS_IS_PW", "0") == "1" >> "%BOT_DIR%\.launch_ui.py"
 echo p = os.environ["PCS_UI_PROFILE"] >> "%BOT_DIR%\.launch_ui.py"
+echo flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) >> "%BOT_DIR%\.launch_ui.py"
+echo def open_browser(exe, pw_mode): >> "%BOT_DIR%\.launch_ui.py"
+echo     if pw_mode: >> "%BOT_DIR%\.launch_ui.py"
+echo         cmd = [exe, "--new-window", "--disable-gpu", "--no-sandbox", "--user-data-dir=" + p, "--no-first-run", u] >> "%BOT_DIR%\.launch_ui.py"
+echo     else: >> "%BOT_DIR%\.launch_ui.py"
+echo         cmd = [exe, "--new-window", "--app=" + u, "--user-data-dir=" + p, "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--window-size=1360,860"] >> "%BOT_DIR%\.launch_ui.py"
+echo     return subprocess.Popen(cmd, creationflags=flags) >> "%BOT_DIR%\.launch_ui.py"
 echo ready = False >> "%BOT_DIR%\.launch_ui.py"
 echo for _ in range(240): >> "%BOT_DIR%\.launch_ui.py"
 echo     try: >> "%BOT_DIR%\.launch_ui.py"
@@ -238,18 +264,22 @@ echo         time.sleep(0.5) >> "%BOT_DIR%\.launch_ui.py"
 echo if ready: >> "%BOT_DIR%\.launch_ui.py"
 echo     time.sleep(0.6) >> "%BOT_DIR%\.launch_ui.py"
 echo     if b and os.path.exists(b): >> "%BOT_DIR%\.launch_ui.py"
-echo         print("[UI] Server ready! Opening Chromium window...", flush=True) >> "%BOT_DIR%\.launch_ui.py"
-echo         flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) >> "%BOT_DIR%\.launch_ui.py"
-echo         subprocess.Popen([b, "--new-window", "--app=" + u, "--user-data-dir=" + p, "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--window-size=1360,860"], creationflags=flags) >> "%BOT_DIR%\.launch_ui.py"
+echo         print("[UI] Server ready. Opening new app window...", flush=True) >> "%BOT_DIR%\.launch_ui.py"
+echo         proc = open_browser(b, is_pw) >> "%BOT_DIR%\.launch_ui.py"
+echo         time.sleep(2.0) >> "%BOT_DIR%\.launch_ui.py"
+echo         rc = proc.poll() >> "%BOT_DIR%\.launch_ui.py"
+echo         if rc not in (None, 0) and fb and os.path.exists(fb) and not (fb.lower() == b.lower()): >> "%BOT_DIR%\.launch_ui.py"
+echo             print("[UI] Primary browser exited early. Opening Chrome new app window...", flush=True) >> "%BOT_DIR%\.launch_ui.py"
+echo             open_browser(fb, False) >> "%BOT_DIR%\.launch_ui.py"
 echo     else: >> "%BOT_DIR%\.launch_ui.py"
-echo         print("[UI] Server ready! Opening default browser...", flush=True) >> "%BOT_DIR%\.launch_ui.py"
+echo         print("[UI] Server ready. Opening default browser...", flush=True) >> "%BOT_DIR%\.launch_ui.py"
 echo         webbrowser.open(u) >> "%BOT_DIR%\.launch_ui.py"
 echo else: >> "%BOT_DIR%\.launch_ui.py"
 echo     print("[UI] Timed out waiting for Streamlit on port " + str(port), flush=True) >> "%BOT_DIR%\.launch_ui.py"
 
 start /B "" "%PY_EXE%" -u "%BOT_DIR%\.launch_ui.py"
 
-"%PY_EXE%" -u -m streamlit run pcs_super_bot.py --server.port %BOT_PORT% --server.address 127.0.0.1 --server.headless true --browser.gatherUsageStats false < nul
+"%PY_EXE%" -u -m streamlit run pcs_super_bot.py --server.port %BOT_PORT% --server.address 127.0.0.1 --server.headless true --browser.gatherUsageStats false --theme.base dark --theme.backgroundColor "#070B14" --theme.secondaryBackgroundColor "#0B1220" --theme.textColor "#E2E8F0" --theme.primaryColor "#38BDF8" --client.toolbarMode minimal < nul
 
 echo.
 echo Bot stopped. Press any key to close this window...
