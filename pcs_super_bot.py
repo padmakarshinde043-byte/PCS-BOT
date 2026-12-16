@@ -39,12 +39,120 @@ SESSION_DIR = os.path.abspath("./pcs_browser_session")
 CHECKPOINT_FILE = os.path.abspath("./pcs_checkpoints.json")
 PROFILES_FILE = os.path.abspath("./pcs_profiles.json")
 
+FAST_CHROMIUM_ARGS = [
+    "--disable-blink-features=AutomationControlled",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-sync",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-default-apps",
+    "--disable-features=TranslateUI,OptimizationHints",
+    "--no-sandbox",
+]
+
 STEALTH_INIT_JS = """
 Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
 Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
 Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
 window.chrome = window.chrome || { runtime: {} };
 """
+
+
+def detect_local_chromium_path() -> str:
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    prog_files = os.environ.get("PROGRAMFILES", "")
+    prog_x86 = os.environ.get("PROGRAMFILES(X86)", "")
+    candidates = [
+        os.path.join(local_app, "Chromium", "Application", "chrome.exe"),
+        os.path.join(prog_files, "Chromium", "Application", "chrome.exe"),
+        os.path.join(prog_x86, "Chromium", "Application", "chrome.exe"),
+        os.path.join(local_app, "Thorium", "Application", "thorium.exe"),
+        os.path.join(prog_files, "Google", "Chrome", "Application", "chrome.exe"),
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+    ]
+    for path_item in candidates:
+        if path_item and os.path.isfile(path_item):
+            return path_item
+    return ""
+
+
+def build_launch_kwargs(
+    browser_mode: str = "Playwright Chromium (Fast)",
+    custom_exe_path: str = "",
+    headless: bool = False,
+    maximize: bool = True,
+) -> Dict[str, Any]:
+    args = list(FAST_CHROMIUM_ARGS)
+    if maximize and not headless:
+        args.append("--start-maximized")
+    kwargs: Dict[str, Any] = {
+        "headless": headless,
+        "args": args,
+    }
+    if browser_mode == "Custom Chromium (.exe Path)":
+        exe = (custom_exe_path or "").strip().strip('"')
+        if not exe or not os.path.isfile(exe):
+            raise FileNotFoundError(
+                f"Chromium executable not found: '{exe or 'empty'}'. Select a valid chrome.exe / chromium path."
+            )
+        kwargs["executable_path"] = exe
+    elif browser_mode == "System Chrome":
+        kwargs["channel"] = "chrome"
+    return kwargs
+
+
+def wait_until_browser_closed(context: BrowserContext, timeout_sec: int = 600) -> float:
+    closed_flag = {"closed": False}
+
+    def _on_close(*_args: Any) -> None:
+        closed_flag["closed"] = True
+
+    try:
+        context.on("close", _on_close)
+    except Exception:
+        pass
+
+    t_start = time.time()
+    while not closed_flag["closed"] and (time.time() - t_start) < timeout_sec:
+        try:
+            open_pages = [pg for pg in context.pages if not pg.is_closed()]
+        except Exception:
+            break
+        if not open_pages:
+            break
+        try:
+            # Yield cleanly to Playwright's event dispatcher so close events fire immediately
+            open_pages[0].wait_for_timeout(120)
+        except Exception:
+            break
+    return round(time.time() - t_start, 2)
+
+
+def test_browser_launch(
+    browser_mode: str = "Playwright Chromium (Fast)",
+    custom_exe_path: str = "",
+) -> Tuple[int, float]:
+    t0 = time.time()
+    launch_kw = build_launch_kwargs(browser_mode, custom_exe_path, headless=False, maximize=False)
+    with sync_playwright() as p:
+        browser = p.chromium.launch(**launch_kw)
+        context = browser.new_context(viewport={"width": 1000, "height": 680})
+        page = context.new_page()
+        page.set_content(
+            "<body style='margin:0;background:#070B14;color:#34D399;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh'>"
+            "<div style='text-align:center'><h2>PCS SUPER BOT — Chromium Ready</h2>"
+            "<p style='color:#94A3B8'>Close this browser window to test instant close detection.</p></div></body>"
+        )
+        open_ms = int((time.time() - t0) * 1000)
+        held_sec = wait_until_browser_closed(context, timeout_sec=120)
+        try:
+            browser.close()
+        except Exception:
+            pass
+    return open_ms, held_sec
 
 st.set_page_config(
     page_title="PCS SUPER BOT",
@@ -607,33 +715,38 @@ def push_to_google_apps_script(webhook_url: str, df: pd.DataFrame) -> Tuple[bool
         return 200 <= resp.status < 300, f"HTTP {resp.status}"
 
 
-def open_login_browser_session(url: str) -> None:
+def open_login_browser_session(
+    url: str,
+    browser_mode: str = "Playwright Chromium (Fast)",
+    custom_exe_path: str = "",
+) -> Tuple[int, float]:
     target_url = normalize_url(url)
     if not target_url:
         raise ValueError("Enter a valid URL.")
     os.makedirs(SESSION_DIR, exist_ok=True)
 
+    launch_kw = build_launch_kwargs(browser_mode, custom_exe_path, headless=False, maximize=True)
+    t0 = time.time()
     with sync_playwright() as p:
         context = p.chromium.launch_persistent_context(
             user_data_dir=SESSION_DIR,
-            headless=False,
-            channel="chrome" if sys.platform.startswith("win") else None,
-            args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
             viewport={"width": 1366, "height": 860},
+            **launch_kw,
         )
         page = context.pages[0] if context.pages else context.new_page()
         apply_stealth(page)
-        page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+        open_ms = int((time.time() - t0) * 1000)
+        try:
+            page.goto(target_url, wait_until="commit", timeout=30000)
+        except Exception:
+            pass
 
-        start = time.time()
-        while time.time() - start < 600:
-            if len(context.pages) == 0:
-                break
-            time.sleep(0.8)
+        held_sec = wait_until_browser_closed(context, timeout_sec=600)
         try:
             context.close()
         except Exception:
             pass
+    return open_ms, held_sec
 
 
 def plan_extraction_strategy(
@@ -795,6 +908,8 @@ def run_data_extractor(
     enable_json_sniffer: bool,
     console: LiveHackerConsole,
     progress_cb: Callable[[float, str], None],
+    browser_mode: str = "Playwright Chromium (Fast)",
+    custom_exe_path: str = "",
 ) -> Dict[str, Any]:
     client = get_gemini_client(api_key)
     target_url = normalize_url(url)
@@ -809,8 +924,8 @@ def run_data_extractor(
     error_screenshot: Optional[bytes] = None
     strategy_note = ""
 
+    launch_kw = build_launch_kwargs(browser_mode, custom_exe_path, headless=False, maximize=True)
     with sync_playwright() as p:
-        launch_args = ["--disable-blink-features=AutomationControlled", "--no-sandbox", "--start-maximized"]
         user_agent = (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -820,23 +935,21 @@ def run_data_extractor(
         page: Optional[Page] = None
 
         try:
-            console.set_step("launch", "running", "Launching Chrome")
+            console.set_step("launch", "running", f"Launching {browser_mode}")
             if use_persistent_session:
                 os.makedirs(SESSION_DIR, exist_ok=True)
                 console.push_code("context = p.chromium.launch_persistent_context(SESSION_DIR, headless=False)", "green")
-                console.push_feed("SESSION", "Opening persistent browser session", "blue")
+                console.push_feed("SESSION", f"Opening {browser_mode} session", "blue")
                 context = p.chromium.launch_persistent_context(
                     user_data_dir=SESSION_DIR,
-                    headless=False,
-                    channel="chrome" if sys.platform.startswith("win") else None,
-                    args=launch_args,
                     user_agent=user_agent,
                     viewport={"width": 1366, "height": 860},
+                    **launch_kw,
                 )
                 page = context.pages[0] if context.pages else context.new_page()
             else:
                 console.push_code("browser = p.chromium.launch(headless=False)", "green")
-                browser = p.chromium.launch(headless=False, args=launch_args)
+                browser = p.chromium.launch(**launch_kw)
                 context = browser.new_context(user_agent=user_agent, viewport={"width": 1366, "height": 860})
                 page = context.new_page()
 
@@ -859,19 +972,22 @@ def run_data_extractor(
             console.push_code(f"page.goto('{target_url}', wait_until='domcontentloaded')", "green")
             console.push_feed("CONNECT", target_url, "blue")
             page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
-            human_delay(1.2, 2.0)
+            page.wait_for_timeout(800)
 
-            if wait_for_login_sec > 0:
+            if wait_for_login_sec > 0 and not page.is_closed():
                 has_password = page.locator("input[type='password']").count() > 0
                 if has_password:
                     console.push_feed("AUTH", f"Login form detected ({wait_for_login_sec}s wait)", "blue")
-                    for _ in range(wait_for_login_sec):
-                        time.sleep(1)
+                    t_wait = time.time()
+                    while (time.time() - t_wait) < wait_for_login_sec:
+                        if page.is_closed():
+                            raise RuntimeError("Browser window was closed by user.")
                         if page.locator("input[type='password']").count() == 0:
                             console.push_feed("AUTH", "Login complete", "green")
                             break
+                        page.wait_for_timeout(250)
                 else:
-                    time.sleep(min(wait_for_login_sec, 4))
+                    page.wait_for_timeout(min(wait_for_login_sec, 2) * 1000)
 
             console.set_step("launch", "done", "Portal Connected")
             console.set_step("plan", "running", "Scanning DOM Selectors")
@@ -1057,20 +1173,23 @@ def run_data_extractor(
     }
 
 
-def collect_xray_artifacts(url: str, console: LiveHackerConsole) -> Dict[str, Any]:
+def collect_xray_artifacts(
+    url: str,
+    console: LiveHackerConsole,
+    browser_mode: str = "Playwright Chromium (Fast)",
+    custom_exe_path: str = "",
+) -> Dict[str, Any]:
     target_url = normalize_url(url)
     if not target_url:
         raise ValueError("Enter a valid website URL.")
 
     network_calls: List[Dict[str, Any]] = []
+    launch_kw = build_launch_kwargs(browser_mode, custom_exe_path, headless=True, maximize=False)
 
     with sync_playwright() as p:
         console.set_step("desktop", "running", "Desktop (1440x900)")
         console.push_code(f"page.goto('{target_url}', viewport=1440x900)", "green")
-        browser = p.chromium.launch(
-            headless=True,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-        )
+        browser = p.chromium.launch(**launch_kw)
         context = browser.new_context(viewport={"width": 1440, "height": 900})
         page = context.new_page()
         apply_stealth(page)
@@ -1484,6 +1603,8 @@ def audit_my_site_design(
     category: str,
     reference_url: str,
     console: LiveHackerConsole,
+    browser_mode: str = "Playwright Chromium (Fast)",
+    custom_exe_path: str = "",
 ) -> Dict[str, Any]:
     client = get_gemini_client(api_key)
     console.set_step("load", "running", site_url if input_mode == "URL" else "Local HTML")
@@ -1495,13 +1616,14 @@ def audit_my_site_design(
         if not target:
             raise ValueError("Enter a valid URL (including http://localhost:... if local).")
         source_label = target
-        console.push_code(f"page.goto('{target}', wait_until='networkidle')", "blue")
-        console.push_feed("VISIT", f"Visiting {target} via Playwright", "blue")
+        console.push_code(f"page.goto('{target}', wait_until='domcontentloaded')", "blue")
+        console.push_feed("VISIT", f"Visiting {target} via {browser_mode}", "blue")
+        launch_kw = build_launch_kwargs(browser_mode, custom_exe_path, headless=True, maximize=False)
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            browser = p.chromium.launch(**launch_kw)
             page = browser.new_page(viewport={"width": 1440, "height": 900})
             page.goto(target, wait_until="domcontentloaded", timeout=45000)
-            human_delay(0.8, 1.4)
+            page.wait_for_timeout(600)
             html_content = page.content()
             browser.close()
     console.set_step("load", "done", f"{len(html_content)} bytes loaded")
@@ -1613,6 +1735,34 @@ def main() -> None:
         api_key = st.text_input("Gemini API Key", value=env_key, type="password")
 
         st.divider()
+        st.subheader("Browser")
+        browser_mode = st.selectbox(
+            "Browser Engine",
+            options=[
+                "Playwright Chromium (Fast)",
+                "Custom Chromium (.exe Path)",
+                "System Chrome",
+            ],
+            index=0,
+        )
+        custom_exe_path = ""
+        if browser_mode == "Custom Chromium (.exe Path)":
+            custom_exe_path = st.text_input(
+                "Chromium .exe Path",
+                value=st.session_state.get("custom_chromium_exe", detect_local_chromium_path()),
+                placeholder=r"C:\Users\...\Chromium\Application\chrome.exe",
+            )
+            st.session_state["custom_chromium_exe"] = custom_exe_path
+
+        if st.button("Test Browser", use_container_width=True):
+            with st.spinner("Launching browser..."):
+                try:
+                    open_ms, held_sec = test_browser_launch(browser_mode, custom_exe_path)
+                    st.success(f"Opened in {open_ms} ms · Closed detected ({held_sec}s).")
+                except Exception as exc:
+                    st.error(f"Error: {exc}")
+
+        st.divider()
         st.subheader("Profiles")
         profiles = load_profiles()
         if profiles:
@@ -1715,8 +1865,10 @@ def main() -> None:
                 else:
                     with st.spinner("Waiting for browser close..."):
                         try:
-                            open_login_browser_session(portal_url)
-                            st.success("Session saved.")
+                            open_ms, held_sec = open_login_browser_session(
+                                portal_url, browser_mode, custom_exe_path
+                            )
+                            st.success(f"Session saved (opened {open_ms} ms, closed in {held_sec}s).")
                         except Exception as exc:
                             st.error(f"Error: {exc}")
 
@@ -1756,6 +1908,8 @@ def main() -> None:
                         enable_json_sniffer=enable_sniffer,
                         console=live_console,
                         progress_cb=update_prog,
+                        browser_mode=browser_mode,
+                        custom_exe_path=custom_exe_path,
                     )
                     st.session_state["extracted_outcome"] = outcome
                 except Exception as exc:
@@ -1891,7 +2045,9 @@ def main() -> None:
                 )
 
                 try:
-                    artifacts = collect_xray_artifacts(target_site_url, xray_console)
+                    artifacts = collect_xray_artifacts(
+                        target_site_url, xray_console, browser_mode, custom_exe_path
+                    )
                     prog.progress(0.6, text="Analyzing...")
                     xray_console.set_step("ai", "running", "Running Gemini 2.5 Pro")
                     xray_console.push_code(f"analysis = gemini_2_5_pro.analyze(fmt='{code_format}')", "blue")
@@ -2101,7 +2257,15 @@ def main() -> None:
                 )
                 try:
                     audit_res = audit_my_site_design(
-                        api_key, input_mode, site_url, raw_html, adv_cat, adv_ref, a_console
+                        api_key,
+                        input_mode,
+                        site_url,
+                        raw_html,
+                        adv_cat,
+                        adv_ref,
+                        a_console,
+                        browser_mode,
+                        custom_exe_path,
                     )
                     st.session_state["advisor_result"] = audit_res
                 except Exception as exc:
