@@ -42,76 +42,88 @@ if not exist "pcs_super_bot.py" (
 echo.
 echo [2/4] Checking Python and Streamlit...
 set "PY_EXE="
+set "BASE_PY="
+
+call :check_py "%BOT_DIR%\venv\Scripts\python.exe"
+if defined PY_EXE goto :py_found
+
+call :check_py "%BOT_DIR%\.venv\Scripts\python.exe"
+if defined PY_EXE goto :py_found
+
+for /f "delims=" %%P in ('where python 2^>nul') do (
+    if not defined PY_EXE call :check_py "%%P"
+)
+if defined PY_EXE goto :py_found
+
+for /f "delims=" %%D in ('dir /b /ad /o-n "%LOCALAPPDATA%\Programs\Python\Python3*" 2^>nul') do (
+    if not defined PY_EXE call :check_py "%LOCALAPPDATA%\Programs\Python\%%D\python.exe"
+)
+if defined PY_EXE goto :py_found
+
+for /f "delims=" %%D in ('dir /b /ad /o-n "C:\Python3*" 2^>nul') do (
+    if not defined PY_EXE call :check_py "C:\%%D\python.exe"
+)
+if defined PY_EXE goto :py_found
+
+for /f "delims=" %%D in ('dir /b /ad /o-n "%PROGRAMFILES%\Python3*" 2^>nul') do (
+    if not defined PY_EXE call :check_py "%PROGRAMFILES%\%%D\python.exe"
+)
+if defined PY_EXE goto :py_found
+
+call :check_py "%USERPROFILE%\anaconda3\python.exe"
+if defined PY_EXE goto :py_found
+
+call :check_py "%USERPROFILE%\miniconda3\python.exe"
+if defined PY_EXE goto :py_found
+
+where py >nul 2>&1
+if %errorlevel%==0 (
+    for /f "delims=" %%P in ('py -c "import sys; print(sys.executable)" 2^>nul') do (
+        if not defined PY_EXE call :check_py "%%P"
+    )
+)
+if defined PY_EXE goto :py_found
+
+echo       Streamlit not found. Running one-time automatic setup...
+if not defined BASE_PY (
+    echo [ERROR] Real Python 3.10+ was not found on this PC.
+    echo         (Microsoft Store Python alias is skipped automatically.)
+    echo         Please install Python from https://www.python.org/downloads/
+    echo         and check "Add Python to PATH".
+    pause
+    exit /b 1
+)
+
+echo       Using base Python: %BASE_PY%
+if not exist "%BOT_DIR%\venv\Scripts\python.exe" (
+    echo       Creating virtual environment in %BOT_DIR%\venv ...
+    "%BASE_PY%" -m venv "%BOT_DIR%\venv"
+)
 
 if exist "%BOT_DIR%\venv\Scripts\python.exe" (
-    "%BOT_DIR%\venv\Scripts\python.exe" -m streamlit --version >nul 2>&1
-    if !errorlevel!==0 set "PY_EXE=%BOT_DIR%\venv\Scripts\python.exe"
-)
-
-if not defined PY_EXE (
-    for /f "delims=" %%P in ('where python 2^>nul') do (
-        if not defined PY_EXE (
-            "%%P" -m streamlit --version >nul 2>&1
-            if !errorlevel!==0 set "PY_EXE=%%P"
-        )
-    )
-)
-
-if not defined PY_EXE (
-    for /f "delims=" %%P in ('where py 2^>nul') do (
-        if not defined PY_EXE (
-            "%%P" -m streamlit --version >nul 2>&1
-            if !errorlevel!==0 set "PY_EXE=%%P"
-        )
-    )
-)
-
-if not defined PY_EXE (
-    echo       Streamlit not found. Running one-time automatic setup...
-    set "BASE_PY="
-    if exist "%BOT_DIR%\venv\Scripts\python.exe" set "BASE_PY=%BOT_DIR%\venv\Scripts\python.exe"
-    if not defined BASE_PY (
-        for /f "delims=" %%P in ('where python 2^>nul') do (
-            if not defined BASE_PY set "BASE_PY=%%P"
-        )
-    )
-    if not defined BASE_PY (
-        for /f "delims=" %%P in ('where py 2^>nul') do (
-            if not defined BASE_PY set "BASE_PY=%%P"
-        )
-    )
-    if not defined BASE_PY (
-        echo [ERROR] Python 3.10+ is not installed on this PC.
-        echo         Please install Python from https://www.python.org/downloads/
-        echo         and check "Add Python to PATH".
-        pause
-        exit /b 1
-    )
-
-    if not exist "%BOT_DIR%\venv\Scripts\python.exe" (
-        echo       Creating virtual environment in %BOT_DIR%\venv ...
-        "!BASE_PY!" -m venv "%BOT_DIR%\venv"
-    )
     set "PY_EXE=%BOT_DIR%\venv\Scripts\python.exe"
-    if not exist "!PY_EXE!" set "PY_EXE=!BASE_PY!"
-
-    echo       Installing Python packages (first time only, 1-2 min)...
-    "!PY_EXE!" -m pip install --upgrade pip
-    if exist "requirements.txt" (
-        "!PY_EXE!" -m pip install -r requirements.txt
-    ) else (
-        "!PY_EXE!" -m pip install streamlit playwright pandas openpyxl google-genai beautifulsoup4 lxml requests python-dotenv
-    )
-    echo       Installing lightweight Chromium engine...
-    "!PY_EXE!" -m playwright install chromium
-
-    "!PY_EXE!" -m streamlit --version >nul 2>&1
-    if !errorlevel! neq 0 (
-        echo [ERROR] Streamlit installation failed. Check the messages above.
-        pause
-        exit /b 1
-    )
+) else (
+    set "PY_EXE=%BASE_PY%"
 )
+
+echo       Installing Python packages (first time only, 1-2 min)...
+"%PY_EXE%" -m pip install --upgrade pip
+if exist "requirements.txt" (
+    "%PY_EXE%" -m pip install -r requirements.txt
+) else (
+    "%PY_EXE%" -m pip install streamlit playwright pandas openpyxl google-genai beautifulsoup4 lxml requests python-dotenv
+)
+echo       Installing lightweight Chromium engine...
+"%PY_EXE%" -m playwright install chromium
+
+"%PY_EXE%" -c "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('streamlit') else 1)" >nul 2>&1
+if %errorlevel% neq 0 (
+    echo [ERROR] Streamlit installation failed. Check the messages above.
+    pause
+    exit /b 1
+)
+
+:py_found
 echo       Python ready: %PY_EXE%
 
 echo.
@@ -178,8 +190,8 @@ set "PCS_BROWSER_EXE=%BROWSER_EXE%"
 set "PCS_BOT_URL=%BOT_URL%"
 set "PCS_UI_PROFILE=%BOT_DIR%\.pcs_ui_profile"
 
-REM Check if PCS SUPER BOT is already running on port 8501
-powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $r=Invoke-WebRequest -Uri ($env:PCS_BOT_URL+'/_stcore/health') -UseBasicParsing -TimeoutSec 1; if($r.StatusCode -eq 200){ exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>&1
+REM Fast check if PCS SUPER BOT is already running on port 8501
+"%PY_EXE%" -c "import os,urllib.request,sys; r=urllib.request.urlopen(os.environ['PCS_BOT_URL']+'/_stcore/health',timeout=1); sys.exit(0 if r.status==200 else 1)" >nul 2>&1
 if %errorlevel%==0 (
     echo.
     echo [4/4] Bot is already running - opening new Chromium window...
@@ -197,10 +209,45 @@ echo [4/4] Starting PCS SUPER BOT (Chromium opens automatically when ready)...
 echo       Keep this window open while using the bot. Close it to stop the bot.
 echo.
 
-start "" /min powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command "$u=$env:PCS_BOT_URL; $b=$env:PCS_BROWSER_EXE; $p=$env:PCS_UI_PROFILE; for($i=0;$i -lt 90;$i++){ try { $r=Invoke-WebRequest -Uri ($u+'/_stcore/health') -UseBasicParsing -TimeoutSec 2; if($r.StatusCode -eq 200){ break } } catch {}; Start-Sleep -Milliseconds 500 }; if($b -and (Test-Path $b)){ Start-Process -FilePath $b -ArgumentList @('--new-window',('--app='+$u),('--user-data-dir='+$p),'--no-first-run','--no-default-browser-check','--disable-extensions','--window-size=1360,860') } else { Start-Process $u }"
+echo import os, time, urllib.request, subprocess, webbrowser > "%BOT_DIR%\.launch_ui.py"
+echo u = os.environ["PCS_BOT_URL"] >> "%BOT_DIR%\.launch_ui.py"
+echo b = os.environ.get("PCS_BROWSER_EXE", "") >> "%BOT_DIR%\.launch_ui.py"
+echo p = os.environ["PCS_UI_PROFILE"] >> "%BOT_DIR%\.launch_ui.py"
+echo ready = False >> "%BOT_DIR%\.launch_ui.py"
+echo for _ in range(150): >> "%BOT_DIR%\.launch_ui.py"
+echo     try: >> "%BOT_DIR%\.launch_ui.py"
+echo         if urllib.request.urlopen(u + "/_stcore/health", timeout=1).status == 200: >> "%BOT_DIR%\.launch_ui.py"
+echo             ready = True >> "%BOT_DIR%\.launch_ui.py"
+echo             break >> "%BOT_DIR%\.launch_ui.py"
+echo     except Exception: >> "%BOT_DIR%\.launch_ui.py"
+echo         time.sleep(0.4) >> "%BOT_DIR%\.launch_ui.py"
+echo if ready: >> "%BOT_DIR%\.launch_ui.py"
+echo     if b and os.path.exists(b): >> "%BOT_DIR%\.launch_ui.py"
+echo         subprocess.Popen([b, "--new-window", "--app=" + u, "--user-data-dir=" + p, "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--window-size=1360,860"]) >> "%BOT_DIR%\.launch_ui.py"
+echo     else: >> "%BOT_DIR%\.launch_ui.py"
+echo         webbrowser.open(u) >> "%BOT_DIR%\.launch_ui.py"
+
+set "PYW_EXE=%PY_EXE:python.exe=pythonw.exe%"
+if exist "%PYW_EXE%" (
+    start "" "%PYW_EXE%" "%BOT_DIR%\.launch_ui.py"
+) else (
+    start "" /min "%PY_EXE%" "%BOT_DIR%\.launch_ui.py"
+)
 
 "%PY_EXE%" -m streamlit run pcs_super_bot.py --server.port %BOT_PORT% --server.address 127.0.0.1 --server.headless true --browser.gatherUsageStats false
 
 echo.
 echo Bot stopped. Press any key to close this window...
 pause >nul
+exit /b 0
+
+:check_py
+set "CAND=%~1"
+if not defined CAND goto :eof
+if not exist "%CAND%" goto :eof
+echo "%CAND%" | findstr /I "WindowsApps" >nul
+if not errorlevel 1 goto :eof
+if not defined BASE_PY set "BASE_PY=%CAND%"
+"%CAND%" -c "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('streamlit') else 1)" >nul 2>&1
+if %errorlevel%==0 set "PY_EXE=%CAND%"
+goto :eof
