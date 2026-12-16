@@ -49,7 +49,11 @@ FAST_CHROMIUM_ARGS = [
     "--disable-background-networking",
     "--disable-component-update",
     "--disable-default-apps",
-    "--disable-features=TranslateUI,OptimizationHints",
+    "--disable-features=TranslateUI,OptimizationHints,MediaRouter",
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
     "--no-sandbox",
 ]
 
@@ -729,6 +733,54 @@ def push_to_google_apps_script(webhook_url: str, df: pd.DataFrame) -> Tuple[bool
         return 200 <= resp.status < 300, f"HTTP {resp.status}"
 
 
+def get_combined_page_html(page: Optional[Page]) -> str:
+    if not page or page.is_closed():
+        return ""
+    parts: List[str] = []
+    try:
+        parts.append(page.content())
+    except Exception:
+        pass
+    try:
+        for fr in page.frames:
+            if fr == page.main_frame:
+                continue
+            try:
+                f_html = fr.content()
+                if f_html and len(f_html) > 80:
+                    parts.append(f_html)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return "\n".join(parts)
+
+
+def get_combined_page_text(page: Optional[Page]) -> str:
+    if not page or page.is_closed():
+        return ""
+    parts: List[str] = []
+    try:
+        t_main = page.inner_text("body")
+        if t_main:
+            parts.append(t_main)
+    except Exception:
+        pass
+    try:
+        for fr in page.frames:
+            if fr == page.main_frame:
+                continue
+            try:
+                t_fr = fr.inner_text("body")
+                if t_fr and len(t_fr.strip()) > 20:
+                    parts.append(t_fr)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return "\n\n".join(parts)
+
+
 def open_login_browser_session(
     url: str,
     browser_mode: str = "Playwright Chromium (Fast)",
@@ -744,7 +796,8 @@ def open_login_browser_session(
     with sync_playwright() as p:
         context = p.chromium.launch_persistent_context(
             user_data_dir=SESSION_DIR,
-            viewport={"width": 1366, "height": 860},
+            no_viewport=True,
+            ignore_https_errors=True,
             **launch_kw,
         )
         page = context.pages[0] if context.pages else context.new_page()
@@ -957,14 +1010,19 @@ def run_data_extractor(
                 context = p.chromium.launch_persistent_context(
                     user_data_dir=SESSION_DIR,
                     user_agent=user_agent,
-                    viewport={"width": 1366, "height": 860},
+                    no_viewport=True,
+                    ignore_https_errors=True,
                     **launch_kw,
                 )
                 page = context.pages[0] if context.pages else context.new_page()
             else:
                 console.push_code("browser = p.chromium.launch(headless=False)", "green")
                 browser = p.chromium.launch(**launch_kw)
-                context = browser.new_context(user_agent=user_agent, viewport={"width": 1366, "height": 860})
+                context = browser.new_context(
+                    user_agent=user_agent,
+                    no_viewport=True,
+                    ignore_https_errors=True,
+                )
                 page = context.new_page()
 
             apply_stealth(page)
@@ -1006,7 +1064,7 @@ def run_data_extractor(
             console.set_step("launch", "done", "Portal Connected")
             console.set_step("plan", "running", "Scanning DOM Selectors")
 
-            html_content = page.content()
+            html_content = get_combined_page_html(page)
             pdf_links = collect_pdf_links(html_content, target_url)
             progress_cb(0.25, "Planning selectors...")
             console.push_code("strategy = plan_extraction_strategy(gemini_2_5_flash, html)", "blue")
@@ -1039,7 +1097,7 @@ def run_data_extractor(
                             console.push_code(f"captured_json_rows += {len(j_rows)}  # page={p_idx}", "green")
                             console.push_feed("JSON", f"Page {p_idx}: +{len(j_rows)} rows", "green")
 
-                    page_html = page.content() if page else ""
+                    page_html = get_combined_page_html(page)
                     pdf_links.extend(collect_pdf_links(page_html, target_url))
                     table_rows = parse_tables_with_bs4(
                         page_html, context_meta={**meta, "Page": str(p_idx)}
@@ -1050,7 +1108,7 @@ def run_data_extractor(
                         sample_vals = " | ".join(list(str(v) for v in table_rows[0].values())[:3])
                         console.push_feed("ROW", f"Page {p_idx} (+{len(table_rows)}): {sample_vals[:90]}", "green")
                     elif not out_rows:
-                        txt = page.inner_text("body") if page else ""
+                        txt = get_combined_page_text(page)
                         ai_rows = ai_fallback_extract_rows(
                             client, txt, user_command, context_meta={**meta, "Page": str(p_idx)}
                         )

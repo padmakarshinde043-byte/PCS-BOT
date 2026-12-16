@@ -224,7 +224,7 @@ if %errorlevel%==0 (
         if "%IS_PLAYWRIGHT_BROWSER%"=="1" (
             start "" "%BROWSER_EXE%" --new-window --disable-gpu --no-sandbox --user-data-dir="%PCS_UI_PROFILE%" "%BOT_URL%"
         ) else (
-            start "" "%BROWSER_EXE%" --new-window --app="%BOT_URL%" --user-data-dir="%PCS_UI_PROFILE%" --no-first-run --no-default-browser-check --disable-extensions --window-size=1360,860
+            start "" "%BROWSER_EXE%" --new-window --app="%BOT_URL%" --user-data-dir="%PCS_UI_PROFILE%" --no-first-run --no-default-browser-check --disable-extensions --start-maximized
         )
     ) else (
         start "" "%BOT_URL%"
@@ -250,7 +250,7 @@ echo def open_browser(exe, pw_mode): >> "%BOT_DIR%\.launch_ui.py"
 echo     if pw_mode: >> "%BOT_DIR%\.launch_ui.py"
 echo         cmd = [exe, "--new-window", "--disable-gpu", "--no-sandbox", "--user-data-dir=" + p, "--no-first-run", u] >> "%BOT_DIR%\.launch_ui.py"
 echo     else: >> "%BOT_DIR%\.launch_ui.py"
-echo         cmd = [exe, "--new-window", "--app=" + u, "--user-data-dir=" + p, "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--window-size=1360,860"] >> "%BOT_DIR%\.launch_ui.py"
+echo         cmd = [exe, "--new-window", "--app=" + u, "--user-data-dir=" + p, "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--start-maximized"] >> "%BOT_DIR%\.launch_ui.py"
 echo     return subprocess.Popen(cmd, creationflags=flags) >> "%BOT_DIR%\.launch_ui.py"
 echo ready = False >> "%BOT_DIR%\.launch_ui.py"
 echo for _ in range(240): >> "%BOT_DIR%\.launch_ui.py"
